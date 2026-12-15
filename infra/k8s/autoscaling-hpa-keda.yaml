@@ -1,0 +1,100 @@
+# HorizontalPodAutoscaler (CPU-driven fast path & gateway) + KEDA Kafka consumer lag scalers
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: inference-service-hpa
+  namespace: guardurl
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: inference-service
+  minReplicas: 2
+  maxReplicas: 16
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: control-plane-hpa
+  namespace: guardurl
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: control-plane
+  minReplicas: 2
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: analysis-workers-kafka-scaler
+  namespace: guardurl
+spec:
+  scaleTargetRef:
+    name: analysis-workers
+  minReplicaCount: 1
+  maxReplicaCount: 12
+  pollingInterval: 10
+  cooldownPeriod: 60
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka.guardurl.svc.cluster.local:9092
+        consumerGroup: guardurl-analysis-workers
+        topic: url.scan.requested
+        lagThreshold: "50"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: sandbox-service-kafka-scaler
+  namespace: guardurl
+spec:
+  scaleTargetRef:
+    name: sandbox-service
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  pollingInterval: 10
+  cooldownPeriod: 90
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka.guardurl.svc.cluster.local:9092
+        consumerGroup: guardurl-sandbox-service
+        topic: url.enrichment.completed
+        lagThreshold: "20"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vision-service-kafka-scaler
+  namespace: guardurl
+spec:
+  scaleTargetRef:
+    name: vision-service
+  minReplicaCount: 1
+  maxReplicaCount: 8
+  pollingInterval: 15
+  cooldownPeriod: 90
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka.guardurl.svc.cluster.local:9092
+        consumerGroup: guardurl-vision-service
+        topic: url.sandbox.completed
+        lagThreshold: "25"

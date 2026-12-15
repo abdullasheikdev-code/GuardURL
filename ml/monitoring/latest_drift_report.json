@@ -1,0 +1,119 @@
+{
+  "generated_at": "2026-12-14T05:23:02.739880Z",
+  "engine": "scipy_ks_psi_v1",
+  "capabilities": {
+    "onnx_fast_path": true,
+    "char_mlp_neural": true,
+    "pytorch_char_cnn_ready": false,
+    "clip_vision_ready": false,
+    "evidently_installed": false,
+    "scipy_drift_engine": true
+  },
+  "reference_label": "val.parquet (4000 URLs)",
+  "comparison_label": "heldout_temporal_test_split (4000 URLs)",
+  "overall_status": "MONITOR",
+  "summary": {
+    "total_features_monitored": 25,
+    "stable_features": 18,
+    "monitor_features": 6,
+    "drift_alert_features": 1,
+    "prediction_score_psi": 0.135173,
+    "prediction_score_ks": 0.169,
+    "prediction_score_wasserstein": 0.152422,
+    "ref_mean_risk_score": 0.4038,
+    "cur_mean_risk_score": 0.5562
+  },
+  "top_shifted_features": [
+    {
+      "feature": "query_length",
+      "psi": 0.443171,
+      "ks_statistic": 0.02125,
+      "ks_pvalue": 0.327113,
+      "ref_mean": 8.3125,
+      "cur_mean": 4.565,
+      "status": "DRIFT_ALERT"
+    },
+    {
+      "feature": "host_entropy",
+      "psi": 0.166444,
+      "ks_statistic": 0.13225,
+      "ks_pvalue": 0.0,
+      "ref_mean": 3.1112,
+      "cur_mean": 3.2354,
+      "status": "MONITOR"
+    },
+    {
+      "feature": "host_length",
+      "psi": 0.160726,
+      "ks_statistic": 0.1265,
+      "ks_pvalue": 0.0,
+      "ref_mean": 14.6463,
+      "cur_mean": 17.3328,
+      "status": "MONITOR"
+    },
+    {
+      "feature": "hex_encoding_ratio",
+      "psi": 0.124849,
+      "ks_statistic": 0.0055,
+      "ks_pvalue": 1.0,
+      "ref_mean": 0.001,
+      "cur_mean": 0.0036,
+      "status": "MONITOR"
+    },
+    {
+      "feature": "query_param_count",
+      "psi": 0.092435,
+      "ks_statistic": 0.011,
+      "ks_pvalue": 0.968903,
+      "ref_mean": 0.3488,
+      "cur_mean": 0.2122,
+      "status": "STABLE"
+    },
+    {
+      "feature": "url_length",
+      "psi": 0.078575,
+      "ks_statistic": 0.1065,
+      "ks_pvalue": 0.0,
+      "ref_mean": 43.3835,
+      "cur_mean": 42.316,
+      "status": "MONITOR"
+    },
+    {
+      "feature": "subdomain_depth",
+      "psi": 0.058405,
+      "ks_statistic": 0.11,
+      "ks_pvalue": 0.0,
+      "ref_mean": 0.2742,
+      "cur_mean": 0.4012,
+      "status": "MONITOR"
+    },
+    {
+      "feature": "special_char_count",
+      "psi": 0.051303,
+      "ks_statistic": 0.10075,
+      "ks_pvalue": 0.0,
+      "ref_mean": 8.6205,
+      "cur_mean": 8.5043,
+      "status": "MONITOR"
+    },
+    {
+      "feature": "digit_ratio",
+      "psi": 0.041085,
+      "ks_statistic": 0.104,
+      "ks_pvalue": 0.0,
+      "ref_mean": 0.1229,
+      "cur_mean": 0.1516,
+      "status": "STABLE"
+    },
+    {
+      "feature": "path_length",
+      "psi": 0.034783,
+      "ks_statistic": 0.04225,
+      "ks_pvalue": 0.001583,
+      "ref_mean": 11.538,
+      "cur_mean": 11.4615,
+      "status": "STABLE"
+    }
+  ],
+  "mlflow_run_id": "d9905e1d4ac34669913daed4dbc2cb5a"
+}

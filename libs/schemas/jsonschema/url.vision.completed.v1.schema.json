@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://guardurl.local/schemas/url.vision.completed.v1.schema.json",
+  "title": "UrlVisionCompletedEvent",
+  "description": "Published by vision-service to Kafka topic url.vision.completed after matching the captured screenshot against the brand index. Added in Phase 5 (see docs/ARCHITECTURE.md Open items).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "tenant_id",
+    "url_hash",
+    "occurred_at",
+    "trace_id",
+    "scan_id",
+    "raw_url",
+    "normalized_host",
+    "matched_brand",
+    "official_domain",
+    "similarity",
+    "is_official_domain"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "pattern": "^1\\.\\d+\\.\\d+$" },
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "tenant_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "url_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|\\+00:00)$"
+    },
+    "trace_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "scan_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "raw_url": { "type": "string", "minLength": 1, "maxLength": 4096 },
+    "normalized_host": { "type": "string", "minLength": 1, "maxLength": 255 },
+    "matched_brand": { "type": ["string", "null"], "minLength": 1, "maxLength": 255 },
+    "official_domain": { "type": ["string", "null"], "minLength": 1, "maxLength": 255 },
+    "similarity": { "type": ["number", "null"], "minimum": -1.0, "maximum": 1.0 },
+    "is_official_domain": { "type": "boolean" }
+  }
+}

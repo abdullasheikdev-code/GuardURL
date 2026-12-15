@@ -1,0 +1,157 @@
+{
+  "feature_version": "1.0.0",
+  "feature_count": 25,
+  "dtype": "float32",
+  "features": [
+    {
+      "index": 0,
+      "name": "url_length",
+      "dtype": "float32",
+      "description": "Total character length of the evaluated URL string"
+    },
+    {
+      "index": 1,
+      "name": "host_length",
+      "dtype": "float32",
+      "description": "Character length of the parsed hostname"
+    },
+    {
+      "index": 2,
+      "name": "path_length",
+      "dtype": "float32",
+      "description": "Character length of the URL path"
+    },
+    {
+      "index": 3,
+      "name": "query_length",
+      "dtype": "float32",
+      "description": "Character length of the URL query string"
+    },
+    {
+      "index": 4,
+      "name": "digit_ratio",
+      "dtype": "float32",
+      "description": "Fraction of ASCII digits in the evaluated URL"
+    },
+    {
+      "index": 5,
+      "name": "letter_ratio",
+      "dtype": "float32",
+      "description": "Fraction of ASCII letters in the evaluated URL"
+    },
+    {
+      "index": 6,
+      "name": "special_char_count",
+      "dtype": "float32",
+      "description": "Count of non-alphanumeric characters in the evaluated URL"
+    },
+    {
+      "index": 7,
+      "name": "host_entropy",
+      "dtype": "float32",
+      "description": "Shannon entropy of the lowercased hostname"
+    },
+    {
+      "index": 8,
+      "name": "path_entropy",
+      "dtype": "float32",
+      "description": "Shannon entropy of the path and query string"
+    },
+    {
+      "index": 9,
+      "name": "subdomain_depth",
+      "dtype": "float32",
+      "description": "Count of dot-separated subdomain labels"
+    },
+    {
+      "index": 10,
+      "name": "tld_category",
+      "dtype": "float32",
+      "description": "0=other, 1=common generic, 2=ccTLD, 3=commonly abused TLD, 4=IP/none"
+    },
+    {
+      "index": 11,
+      "name": "is_ip_host",
+      "dtype": "float32",
+      "description": "1 if host is an IPv4 or IPv6 literal, else 0"
+    },
+    {
+      "index": 12,
+      "name": "is_punycode",
+      "dtype": "float32",
+      "description": "1 if host uses punycode (xn--) or non-ASCII IDN characters, else 0"
+    },
+    {
+      "index": 13,
+      "name": "has_at_symbol",
+      "dtype": "float32",
+      "description": "1 if '@' appears in the evaluated URL, else 0"
+    },
+    {
+      "index": 14,
+      "name": "has_explicit_port",
+      "dtype": "float32",
+      "description": "1 if netloc specifies an explicit port, else 0"
+    },
+    {
+      "index": 15,
+      "name": "has_double_slash_in_path",
+      "dtype": "float32",
+      "description": "1 if '//' appears in the URL path, else 0"
+    },
+    {
+      "index": 16,
+      "name": "suspicious_keyword_count",
+      "dtype": "float32",
+      "description": "Number of suspicious credential/action keywords present"
+    },
+    {
+      "index": 17,
+      "name": "brand_in_subdomain_or_path",
+      "dtype": "float32",
+      "description": "Targeted brand matches in subdomain or path excluding SLD"
+    },
+    {
+      "index": 18,
+      "name": "host_hyphen_count",
+      "dtype": "float32",
+      "description": "Count of '-' characters in hostname"
+    },
+    {
+      "index": 19,
+      "name": "url_hyphen_count",
+      "dtype": "float32",
+      "description": "Count of '-' characters in the evaluated URL"
+    },
+    {
+      "index": 20,
+      "name": "is_shortener",
+      "dtype": "float32",
+      "description": "1 if registered domain matches a known URL shortener, else 0"
+    },
+    {
+      "index": 21,
+      "name": "longest_token_length",
+      "dtype": "float32",
+      "description": "Length of the longest alphanumeric token"
+    },
+    {
+      "index": 22,
+      "name": "path_depth",
+      "dtype": "float32",
+      "description": "Count of non-empty '/' segments in the path"
+    },
+    {
+      "index": 23,
+      "name": "query_param_count",
+      "dtype": "float32",
+      "description": "Count of '&'-separated query parameters"
+    },
+    {
+      "index": 24,
+      "name": "hex_encoding_ratio",
+      "dtype": "float32",
+      "description": "Fraction of characters occupied by %XX hex escapes"
+    }
+  ]
+}

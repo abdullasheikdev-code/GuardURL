@@ -1,0 +1,23 @@
+# Default owners for GuardURL (replace placeholder handles with active GitHub users/teams)
+* @guardurl-maintainers
+
+# Documentation & CI
+/docs/ @guardurl-maintainers
+/.github/ @guardurl-maintainers
+
+# Applications & Realtime
+/apps/ @guardurl-maintainers
+/services/realtime-service/ @guardurl-maintainers
+
+# Security Control Plane
+/services/control-plane/ @guardurl-maintainers
+
+# ML, Inference & Workers
+/services/inference-service/ @guardurl-maintainers
+/services/analysis-workers/ @guardurl-maintainers
+/services/sandbox-service/ @guardurl-maintainers
+/services/vision-service/ @guardurl-maintainers
+/services/copilot-service/ @guardurl-maintainers
+/ml/ @guardurl-maintainers
+/libs/schemas/ @guardurl-maintainers
+/infra/ @guardurl-maintainers

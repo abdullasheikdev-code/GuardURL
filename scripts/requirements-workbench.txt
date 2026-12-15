@@ -1,0 +1,16 @@
+# Runtime dependencies for GuardURL Workbench API (scripts/workbench_api.py)
+# Install local packages alongside:
+#   pip install --no-deps -e ./ml/features -e ./libs/schemas
+fastapi==0.167.0
+joblib==1.6.0
+lightgbm==4.7.0
+mlflow==3.18.1
+numpy==2.4.6
+onnxruntime==1.32.0
+pandas==3.1.2
+pydantic==2.14.4
+python-dotenv==1.2.4
+scikit-learn==1.9.1
+shap==0.51.0
+tldextract==5.4.0
+uvicorn==0.56.0

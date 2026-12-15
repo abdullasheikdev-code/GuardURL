@@ -1,0 +1,71 @@
+server:
+  address: ${CONTROL_PLANE_HOST:127.0.0.1}
+  port: ${CONTROL_PLANE_PORT:8085}
+
+spring:
+  application:
+    name: guardurl-control-plane
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+    deserialization:
+      fail-on-unknown-properties: true
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:127.0.0.1}:${POSTGRES_PORT:5434}/${POSTGRES_DB:guardurl}
+    username: ${POSTGRES_USER:guardurl_admin}
+    password: ${POSTGRES_PASSWORD:}
+    hikari:
+      connection-timeout: 2500
+      initialization-fail-timeout: -1
+      maximum-pool-size: 16
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6380}
+      password: ${REDIS_PASSWORD:}
+      timeout: 150ms
+      connect-timeout: 250ms
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:127.0.0.1:9092}
+    producer:
+      acks: "1"
+      retries: 1
+      properties:
+        max.block.ms: 1500
+        request.timeout.ms: 2000
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+guardurl:
+  environment: ${GUARDURL_ENV:local}
+  jwt-secret: ${JWT_SECRET:replace-with-local-dev-jwt-secret-placeholder}
+  jwt-issuer: ${JWT_ISSUER:guardurl-auth}
+  jwt-audience: ${JWT_AUDIENCE:guardurl-api}
+  jwt-ttl-seconds: ${JWT_TTL_SECONDS:3600}
+  oauth2-jwk-set-uri: ${OAUTH2_JWK_SET_URI:}
+  allow-demo-auth: ${INFERENCE_ALLOW_DEMO_AUTH:true}
+  inference-service-url: ${INFERENCE_SERVICE_URL:http://127.0.0.1:8001}
+  cors-origins: ${CORS_ORIGINS:http://127.0.0.1:3000,http://localhost:3000}
+  default-rate-limit-rpm: ${DEFAULT_RATE_LIMIT_RPM:600}
+  kafka-feedback-enabled: ${KAFKA_FEEDBACK_ENABLED:true}
+  kafka-feedback-topic: feedback.labels
+  kafka-feedback-dlq-topic: feedback.labels.dlq
+  redis-circuit-breaker-seconds: 10
+  inference-connect-timeout-ms: 1500
+  inference-request-timeout-ms: 5000
+  google-client-id: ${GOOGLE_CLIENT_ID:}
+  google-client-secret: ${GOOGLE_CLIENT_SECRET:}
+  github-client-id: ${GITHUB_CLIENT_ID:}
+  github-client-secret: ${GITHUB_CLIENT_SECRET:}
+  okta-issuer: ${OKTA_ISSUER:}
+  okta-client-id: ${OKTA_CLIENT_ID:}
+  okta-client-secret: ${OKTA_CLIENT_SECRET:}
+  public-web-origin: ${PUBLIC_WEB_ORIGIN:http://127.0.0.1:3000}
+  public-gateway-origin: ${PUBLIC_GATEWAY_ORIGIN:http://127.0.0.1:3000/gateway}

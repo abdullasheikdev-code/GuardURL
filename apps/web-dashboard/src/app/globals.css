@@ -1,0 +1,71 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  background-color: #f3f7f5;
+  background-image:
+    radial-gradient(ellipse 72% 45% at 15% -8%, rgba(16, 185, 129, 0.16), transparent 64%),
+    radial-gradient(ellipse 58% 40% at 88% 4%, rgba(20, 184, 166, 0.11), transparent 60%),
+    radial-gradient(ellipse 45% 32% at 50% 85%, rgba(201, 162, 77, 0.08), transparent 65%);
+  background-attachment: fixed;
+}
+
+@layer components {
+  .editorial-card {
+    @apply relative overflow-hidden rounded-3xl border border-[#062116]/10 bg-white/95 shadow-[0_20px_50px_-24px_rgba(6,33,22,0.16)] backdrop-blur-sm;
+  }
+
+  .luxury-vault-card {
+    @apply relative overflow-hidden rounded-3xl border border-[#c9a24d]/35 bg-gradient-to-br from-[#fcfbf7] via-white to-[#f4f8f5] shadow-[0_24px_55px_-26px_rgba(6,33,22,0.2)];
+  }
+
+  .emerald-hero {
+    @apply relative overflow-hidden rounded-3xl border border-[#c9a24d]/30 bg-gradient-to-br from-[#041910] via-[#092b1c] to-[#11422c] text-white shadow-[0_32px_72px_-24px_rgba(4,25,16,0.62)];
+  }
+
+  .sage-showcase {
+    @apply relative overflow-hidden rounded-3xl border border-[#c9a24d]/25 bg-gradient-to-br from-[#234d36] via-[#173a27] to-[#0c2618] text-white shadow-[0_26px_60px_-24px_rgba(11,43,27,0.52)];
+  }
+
+  .lime-banner {
+    @apply relative overflow-hidden rounded-3xl border border-lime-300/40 bg-gradient-to-r from-[#5ea826] via-[#22c55e] to-[#10b981] text-white shadow-[0_20px_50px_-18px_rgba(22,163,74,0.45)];
+  }
+
+  .luxury-gold-badge {
+    @apply inline-flex items-center gap-1 rounded-full border border-[#c9a24d]/45 bg-gradient-to-r from-[#faf3df] to-[#f4e7be] px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-[#6b4f12];
+  }
+
+  .bento-card {
+    @apply relative overflow-hidden rounded-3xl border border-emerald-950/10 bg-white shadow-[0_16px_40px_-20px_rgba(6,44,28,0.15)];
+  }
+
+  .bento-tile {
+    @apply rounded-2xl border border-emerald-950/10 bg-emerald-50/45 transition duration-200 hover:border-emerald-500/35 hover:bg-emerald-50/80;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(209, 250, 229, 0.35);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(16, 185, 129, 0.45);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(5, 150, 105, 0.75);
+}

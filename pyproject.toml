@@ -1,0 +1,51 @@
+[project]
+name = "guardurl"
+version = "0.0.0"
+description = "GuardURL real-time phishing and malicious URL detection platform (shared Python tooling config)"
+requires-python = ">=3.10"
+
+[tool.black]
+line-length = 100
+target-version = ["py310", "py311"]
+extend-exclude = '''
+/(
+    \.git
+  | \.venv
+  | venv
+  | node_modules
+  | target
+  | build
+  | dist
+  | mlruns
+)/
+'''
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = [
+  ".git",
+  ".venv",
+  "venv",
+  "node_modules",
+  "target",
+  "build",
+  "dist",
+  "mlruns",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "N", "W"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["guardurl"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "libs/schemas/python"]
+testpaths = ["tests"]
+markers = [
+  "integration: requires running Docker Compose local stack (make up)",
+]

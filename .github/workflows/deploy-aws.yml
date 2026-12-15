@@ -1,0 +1,101 @@
+name: Build and Push GuardURL Images to AWS ECR
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Container image tag to build and push"
+        required: true
+        default: "0.9.0"
+      deploy_eks:
+        description: "Roll out updated images to Amazon EKS (requires EKS_CLUSTER_NAME var)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-push-ecr:
+    name: Build & Push Services to Amazon ECR
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      IMAGE_TAG: ${{ github.event.inputs.image_tag || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Fetch ONNX model artifacts from S3 or CI fixture
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          GUARDURL_ARTIFACTS_S3_URI: ${{ vars.GUARDURL_ARTIFACTS_S3_URI }}
+        run: |
+          chmod +x scripts/fetch_artifacts_s3.sh
+          if [ -n "${GUARDURL_ARTIFACTS_S3_URI:-}" ]; then
+            ./scripts/fetch_artifacts_s3.sh
+          else
+            echo "ERROR: Set repository variable GUARDURL_ARTIFACTS_S3_URI to s3://<bucket>/guardurl-artifacts before building production images."
+            exit 1
+          fi
+
+      - name: Log in to Amazon ECR
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          ECR_REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          echo "ECR_REGISTRY=${ECR_REGISTRY}" >> "$GITHUB_ENV"
+          aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+      - name: Build and push multi-service images
+        shell: bash
+        run: |
+          set -euo pipefail
+          declare -A DOCKERFILES=(
+            ["control-plane"]="infra/docker/control-plane.Dockerfile"
+            ["inference-service"]="infra/docker/inference-service.Dockerfile"
+            ["analysis-workers"]="infra/docker/analysis-workers.Dockerfile"
+            ["copilot-service"]="infra/docker/copilot-service.Dockerfile"
+            ["realtime-service"]="infra/docker/realtime-service.Dockerfile"
+            ["workbench-api"]="infra/docker/workbench-api.Dockerfile"
+            ["web-dashboard"]="infra/docker/web-dashboard.Dockerfile"
+          )
+
+          for svc in "${!DOCKERFILES[@]}"; do
+            repo="guardurl/${svc}"
+            aws ecr describe-repositories --repository-names "${repo}" --region "${AWS_REGION}" >/dev/null 2>&1 || \
+              aws ecr create-repository --repository-name "${repo}" --image-scanning-configuration scanOnPush=true --region "${AWS_REGION}" >/dev/null
+            img="${ECR_REGISTRY}/${repo}:${IMAGE_TAG}"
+            if [ "${svc}" = "control-plane" ]; then
+              docker build -f "${DOCKERFILES[$svc]}" -t "${img}" services/control-plane
+            else
+              docker build -f "${DOCKERFILES[$svc]}" -t "${img}" .
+            fi
+            docker push "${img}"
+          done
+
+      - name: Update EKS manifests (optional)
+        if: ${{ github.event.inputs.deploy_eks == true }}
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+        run: |
+          aws eks update-kubeconfig --name "${EKS_CLUSTER_NAME}" --region "${AWS_REGION}"
+          pushd infra/k8s
+          for svc in control-plane inference-service analysis-workers realtime-service copilot-service web-dashboard; do
+            kubectl kustomize . >/dev/null
+            kustomize edit set image "ghcr.io/guardurl/${svc}:0.8.0=${ECR_REGISTRY}/guardurl/${svc}:${IMAGE_TAG}" || true
+          done
+          popd
+          kubectl apply -k infra/k8s

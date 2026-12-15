@@ -1,0 +1,24 @@
+# Pinned Phase 3 (Fast-Path Inference Service) Python 3.11 dependencies
+# Install local workspace packages alongside these:
+#   pip install --no-deps -e ./ml/features
+#   pip install --no-deps -e ./libs/schemas
+argon2-cffi==23.1.0
+confluent-kafka==2.16.2
+fastapi==0.167.0
+httpx>=0.27.0,<0.29.0
+jsonschema==4.26.0
+numpy==2.4.6
+onnxruntime==1.32.0
+pandas==3.1.2
+prometheus-client>=0.21.0,<0.25.0
+psycopg2-binary==2.9.13
+pydantic==2.14.4
+pydantic-settings==2.16.4
+PyJWT==2.15.1
+pytest==8.4.2
+python-dotenv==1.2.4
+redis==5.3.1
+setuptools==65.5.0
+tldextract==5.4.0
+uvicorn==0.56.0
+wheel==0.48.0

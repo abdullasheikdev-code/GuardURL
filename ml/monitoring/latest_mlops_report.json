@@ -1,0 +1,42 @@
+{
+  "generated_at": "2026-12-14T05:24:34.551556Z",
+  "duration_seconds": 4.17,
+  "capabilities": {
+    "onnx_fast_path": true,
+    "char_mlp_neural": true,
+    "pytorch_char_cnn_ready": false,
+    "clip_vision_ready": false,
+    "evidently_installed": false,
+    "scipy_drift_engine": true
+  },
+  "feedback_ingestion": {
+    "accepted_samples": 0,
+    "rejected_domain_leakage": 0,
+    "zero_domain_overlap_verified": true
+  },
+  "eval_rows": 6000,
+  "champion_model": {
+    "name": "guardurl-fast-path (Calibrated LightGBM)",
+    "pr_auc": 0.98866,
+    "roc_auc": 0.98606,
+    "brier_score": 0.03959,
+    "recall_at_0_1pct_fpr": 0.48816,
+    "recall_at_1_0pct_fpr": 0.66567
+  },
+  "challenger_model": {
+    "name": "Hybrid Char-MLP Neural + LightGBM Ensemble",
+    "pr_auc": 0.992,
+    "roc_auc": 0.98917,
+    "brier_score": 0.0398,
+    "recall_at_0_1pct_fpr": 0.78321,
+    "recall_at_1_0pct_fpr": 0.86867
+  },
+  "promotion_gate": {
+    "passed": true,
+    "decision": "READY_FOR_SHADOW_CANARY",
+    "pr_auc_delta": 0.00335,
+    "brier_delta": 0.00021,
+    "reason": "Challenger neural ensemble matched or beat Champion precision-recall and calibration."
+  },
+  "mlflow_run_id": "b30bff23422c43b5ac6f13be192fae00"
+}

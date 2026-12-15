@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=65.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "guardurl-features"
+version = "1.0.0"
+description = "Pure, deterministic, offline lexical feature extraction library for GuardURL"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26.0,<3.0.0",
+  "pandas>=2.2.0,<4.0.0",
+  "tldextract>=5.1.0,<6.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["guardurl_features*"]
+
+[tool.setuptools.package-data]
+guardurl_features = ["brands.json", "feature_schema.json", "tranco_trusted_roots.txt.gz"]

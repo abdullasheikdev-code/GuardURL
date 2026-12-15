@@ -1,0 +1,16 @@
+{
+  "name": "@guardurl/browser-extension",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GuardURL Manifest V3 browser extension for pre-click phishing and malicious URL protection",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,18 @@
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration
+
+guardurl:
+  environment: test
+  jwt-secret: guardurl-unit-test-hmac-secret-minimum-32-bytes
+  jwt-issuer: guardurl-auth
+  jwt-audience: guardurl-api
+  jwt-ttl-seconds: 3600
+  allow-demo-auth: true
+  cors-origins: http://127.0.0.1:3000
+  kafka-feedback-enabled: true
+  kafka-feedback-topic: feedback.labels
+  kafka-feedback-dlq-topic: feedback.labels.dlq

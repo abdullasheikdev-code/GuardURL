@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GuardURL Web Shield</title>
+    <style>
+      body {
+        width: 340px;
+        margin: 0;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #f5f9f6;
+        color: #062116;
+      }
+      .header {
+        background: linear-gradient(135deg, #062116, #0b3b27);
+        color: #fff;
+        padding: 16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .brand {
+        font-weight: 800;
+        font-size: 15px;
+        letter-spacing: -0.01em;
+      }
+      .sub {
+        font-size: 10px;
+        color: #e5c97b;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        margin-top: 2px;
+      }
+      .body {
+        padding: 14px 16px 16px;
+      }
+      .card {
+        background: #fff;
+        border: 1px solid #d9e7de;
+        border-radius: 14px;
+        padding: 12px;
+        margin-bottom: 12px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .status-pill {
+        display: inline-block;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+      }
+      .safe { background: #ecfdf5; color: #047857; }
+      .warn { background: #fffbeb; color: #b45309; }
+      .block { background: #fff1f2; color: #be123c; }
+      .muted { color: #52685e; font-size: 12px; line-height: 1.4; }
+      label { display: block; font-size: 11px; font-weight: 700; color: #365044; margin: 8px 0 4px; }
+      input[type="text"], input[type="password"] {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid #cbd9d1;
+        font-size: 12px;
+      }
+      button {
+        width: 100%;
+        padding: 9px 12px;
+        border: 0;
+        border-radius: 10px;
+        background: #062116;
+        color: #fff;
+        font-weight: 700;
+        font-size: 12px;
+        cursor: pointer;
+        margin-top: 8px;
+      }
+      button.secondary {
+        background: #e9f2ec;
+        color: #062116;
+      }
+      button:hover { opacity: 0.94; }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div>
+        <div class="brand">GuardURL Web Shield</div>
+        <div class="sub">Pre-Click Link Protection</div>
+      </div>
+      <label style="color:#fff;margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input id="enabledToggle" type="checkbox" checked />
+        <span style="font-size:11px;">Active</span>
+      </label>
+    </div>
+
+    <div class="body">
+      <div class="card">
+        <div class="row">
+          <strong style="font-size:12px;">Current Page</strong>
+          <span id="verdictBadge" class="status-pill safe">Ready</span>
+        </div>
+        <div id="currentHost" class="muted" style="margin-top:6px;word-break:break-all;">—</div>
+        <div id="verdictSummary" class="muted" style="margin-top:4px;">
+          Click below to check the active tab right now.
+        </div>
+        <button id="scanNowBtn" type="button">Check Current Page</button>
+      </div>
+
+      <div class="card">
+        <strong style="font-size:12px;">Workspace Connection</strong>
+        <label for="gatewayInput">GuardURL Service Address</label>
+        <input id="gatewayInput" type="text" placeholder="http://127.0.0.1:8085" />
+        <label for="apiKeyInput">Workspace Access Key</label>
+        <input id="apiKeyInput" type="password" placeholder="Paste key from Workspace & Keys" />
+        <button id="saveBtn" class="secondary" type="button">Save Settings</button>
+        <div id="saveStatus" class="muted" style="margin-top:6px;"></div>
+      </div>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

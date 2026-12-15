@@ -1,0 +1,52 @@
+{
+  "title": "GuardURL Platform SLA & Threat Operations",
+  "uid": "guardurl-sla-ops",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Fast-Path Scoring p99 Latency (<25ms SLA)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(guardurl_inference_duration_seconds_bucket[5m])) by (le)) * 1000",
+          "legendFormat": "inference p99 (ms)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Control-Plane End-to-End Request Latency (<40ms SLA)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(http_server_requests_seconds_bucket{uri=\"/api/v1/scan\"}[5m])) by (le)) * 1000",
+          "legendFormat": "gateway e2e p99 (ms)"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Decision Tier Breakdown (Bloom vs Redis vs ONNX)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum(rate(guardurl_cache_tier_total[5m])) by (tier)",
+          "legendFormat": "{{tier}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Kafka Slow-Path Lag (KEDA Trigger Signal)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(kafka_consumergroup_lag{topic=~\"url.*\"}) by (topic, consumergroup)",
+          "legendFormat": "{{topic}}"
+        }
+      ]
+    }
+  ]
+}

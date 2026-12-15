@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GuardURL — Dangerous Website Blocked</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: radial-gradient(circle at top, #102a1f, #06150f);
+        color: #f8fafc;
+      }
+      .card {
+        max-width: 560px;
+        width: 100%;
+        background: #ffffff;
+        color: #062116;
+        border-radius: 22px;
+        padding: 32px;
+        box-shadow: 0 28px 60px -20px rgba(0, 0, 0, 0.55);
+        border: 1px solid rgba(201, 162, 77, 0.35);
+      }
+      .badge {
+        display: inline-block;
+        background: #fff1f2;
+        color: #be123c;
+        border: 1px solid #fecdd3;
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      h1 {
+        margin: 14px 0 8px;
+        font-size: 26px;
+        line-height: 1.2;
+      }
+      .host {
+        margin: 14px 0;
+        padding: 12px 14px;
+        border-radius: 12px;
+        background: #f8faf9;
+        border: 1px solid #e2e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13px;
+        word-break: break-all;
+      }
+      p {
+        color: #475569;
+        font-size: 14px;
+        line-height: 1.55;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 22px;
+      }
+      button {
+        padding: 11px 18px;
+        border-radius: 12px;
+        font-weight: 700;
+        font-size: 13px;
+        cursor: pointer;
+        border: 0;
+      }
+      .primary {
+        background: #062116;
+        color: #ffffff;
+      }
+      .ghost {
+        background: transparent;
+        color: #64748b;
+        border: 1px solid #cbd5e1;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <span class="badge">Protected · Threat Blocked</span>
+      <h1>GuardURL stopped this page before it loaded</h1>
+      <p id="summaryText">
+        This website showed strong signs of phishing or impersonation. Entering passwords or payment
+        details here could compromise your account.
+      </p>
+      <div class="host">
+        <strong id="hostText">Unknown destination</strong>
+        <div id="scoreText" style="margin-top:4px;color:#be123c;font-weight:700;"></div>
+      </div>
+      <div class="actions">
+        <button id="backBtn" class="primary" type="button">Go Back to Safety</button>
+        <button id="proceedBtn" class="ghost" type="button">Continue anyway (not recommended)</button>
+      </div>
+    </main>
+    <script type="module" src="warning.js"></script>
+  </body>
+</html>

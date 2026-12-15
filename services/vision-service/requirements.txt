@@ -1,0 +1,8 @@
+# Pinned Phase 5 (CLIP ViT-B/32 Vision Brand Matcher) Python 3.11 dependencies
+# Install local schemas package alongside:
+#   pip install --no-deps -e ./libs/schemas
+numpy==2.4.6
+pillow==11.1.0
+tldextract==5.4.0
+torch==2.6.0
+transformers==4.49.0

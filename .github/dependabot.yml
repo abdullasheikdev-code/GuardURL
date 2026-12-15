@@ -1,0 +1,52 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "pip"
+    directories:
+      - "/services/inference-service"
+      - "/services/analysis-workers"
+      - "/services/vision-service"
+      - "/services/copilot-service"
+      - "/services/sandbox-service"
+      - "/ml"
+      - "/libs/schemas"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "npm"
+    directories:
+      - "/apps/web-dashboard"
+      - "/apps/browser-extension"
+      - "/services/realtime-service"
+      - "/services/sandbox-service"
+    schedule:
+      interval: "weekly"
+
+  # Remove unused Java build ecosystem (maven vs gradle) once Phase 4 selects one for control-plane
+  - package-ecosystem: "maven"
+    directory: "/services/control-plane"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "gradle"
+    directory: "/services/control-plane"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/infra/docker"
+      - "/services/control-plane"
+      - "/services/inference-service"
+      - "/services/analysis-workers"
+      - "/services/sandbox-service"
+      - "/services/vision-service"
+      - "/services/realtime-service"
+      - "/services/copilot-service"
+      - "/apps/web-dashboard"
+    schedule:
+      interval: "weekly"

@@ -1,0 +1,7 @@
+# Pinned Phase 5 (Isolated Playwright Sandbox Service) Python 3.11 dependencies
+# Install local schemas package alongside:
+#   pip install --no-deps -e ./libs/schemas
+boto3==1.37.28
+confluent-kafka==2.16.2
+playwright==1.50.0
+tldextract==5.4.0
