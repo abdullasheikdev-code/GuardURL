@@ -226,3 +226,23 @@ def test_component_brand_weighting_and_trusted_root_allowlist() -> None:
     assert idn_sig.is_punycode is True
     assert idn_adj >= 0.947086
 
+    # 6. Ambiguous abused-TLD without impersonation/keywords/port routes to slow-path review (< block)
+    epic_adj, epic_sig, epic_note = apply_domain_safeguard(
+        "https://www.epic-sports.live/",
+        calibrated_prob=0.977,
+        allow_threshold=0.021196,
+        block_threshold=0.947086,
+    )
+    assert epic_sig.brand_risk_tier == "none"
+    assert 0.30 <= epic_adj < 0.70
+    assert epic_note is not None and ".live" in epic_note
+
+    # Explicit high-risk port on abused TLD remains BLOCK
+    port_adj, _, _ = apply_domain_safeguard(
+        "http://botnet-loader-12.top:8080/gate/arm7.sh",
+        calibrated_prob=0.99,
+        allow_threshold=0.021196,
+        block_threshold=0.947086,
+    )
+    assert port_adj >= 0.947086
+

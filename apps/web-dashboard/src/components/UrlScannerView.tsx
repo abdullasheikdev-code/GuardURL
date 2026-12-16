@@ -241,6 +241,22 @@ function buildEvidenceDrivers(
     });
   }
 
+  if (scan.verdict === "UNCERTAIN_SLOW_PATH" && scan.safeguard_note) {
+    evidence.push({
+      title: "Unverified TLD — Slow-Path Review",
+      detail: scan.safeguard_note,
+      severity: "moderate",
+    });
+    if (scan.redirect_unwrapped && scan.wrapper_host) {
+      evidence.push({
+        title: "Search / Tracking Redirect Unwrapped",
+        detail: `Safely unwrapped tracking wrapper from ${scan.wrapper_host} to inspect destination ${scan.normalized_host}.`,
+        severity: "safe",
+      });
+    }
+    return evidence;
+  }
+
   const cleanDriver = shap?.top_shap_contributions[0];
   if (evidence.length === 0 && cleanDriver && scan.verdict !== "ALLOW") {
     evidence.push({

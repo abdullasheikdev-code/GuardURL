@@ -677,4 +677,18 @@ def test_yahoo_ru_redirect_unwrapping_and_trusted_domain_postprocessing() -> Non
             assert d["calibrated_prob"] >= 0.94, (phish_url, d)
             assert d["trusted_root_domain"] is False
 
+        # Yahoo search redirect to unverified .live site unwraps cleanly and routes to slow-path review
+        yahoo_epic = (
+            "https://rd.search.yahoo.com/_ylt=A2RTZXUiOSJr0AIAUHHnHgx.;_ylu=Y29sbwNhcC1zb3V0/"
+            "RV=2/RE=1798614562/RO=10/RU=https%3a%2f%2fwww.epic-sports.live%2f/RK=0/RS=CXxz"
+        )
+        r_epic = client.post("/v1/scan", json={"url": yahoo_epic}, headers=hdr)
+        assert r_epic.status_code == 200
+        d_epic = r_epic.json()
+        assert d_epic["redirect_unwrapped"] is True
+        assert d_epic["wrapper_host"] == "rd.search.yahoo.com"
+        assert d_epic["normalized_host"] == "www.epic-sports.live"
+        assert d_epic["verdict"] == "UNCERTAIN_SLOW_PATH", d_epic
+        assert 0.30 <= d_epic["calibrated_prob"] < 0.70, d_epic
+
 

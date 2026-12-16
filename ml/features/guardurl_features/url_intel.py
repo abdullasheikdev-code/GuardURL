@@ -590,4 +590,35 @@ def apply_domain_safeguard(
             score = round(safe_cap, 6)
         return score, signals, "Clean HTTPS domain with zero phishing or impersonation indicators"
 
+    # 4. Ambiguous / abused-TLD slow-path review guardrail:
+    # When an external domain exceeds block_threshold purely due to TLD/shape priors (zero
+    # impersonation, credential keywords, explicit ports, IP/punycode, or encoding tricks),
+    # route to SUSPICIOUS (UNCERTAIN_SLOW_PATH) for deep inspection rather than hard 98/100 BLOCK.
+    if (
+        not comp.is_ip
+        and not signals.has_at_symbol
+        and not signals.is_punycode
+        and not comp.has_port
+        and comp.registered_domain not in cfg["shorteners"]
+        and signals.brand_risk_tier == "none"
+        and signals.suspicious_host_path_hits == 0
+        and not signals.open_redirect_untrusted
+        and sub_depth <= 2
+        and host_hyphens <= 2
+        and hex_ratio <= 0.03
+        and score >= block_threshold
+    ):
+        review_cap = round(min(0.64, max(allow_threshold + 0.10, 0.58)), 6)
+        if block_threshold > review_cap:
+            score = review_cap
+        tld_label = f".{top_tld}" if top_tld else "unverified"
+        return (
+            score,
+            signals,
+            (
+                f"Unverified {tld_label} domain routed for slow-path review "
+                "(no brand impersonation or credential-bait cues detected)"
+            ),
+        )
+
     return score, signals, None
