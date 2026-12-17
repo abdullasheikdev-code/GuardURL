@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for GuardURL Phase 7 RAG Security Copilot Service (context: '.')
-FROM python:3.11.11-slim-bookworm AS builder
+FROM python:3.15.3-slim-bookworm AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -11,7 +11,7 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install -r /build/requirements.txt
 
-FROM python:3.11.11-slim-bookworm AS runtime
+FROM python:3.15.3-slim-bookworm AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/app/services/copilot-service" \
