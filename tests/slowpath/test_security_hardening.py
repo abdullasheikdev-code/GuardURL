@@ -335,3 +335,60 @@ def test_conflicting_ti_openphish_hit_overrides_valid_tls_and_clean_ct() -> None
     assert out["unified_verdict"] == "BLOCKED"
     assert out["threat_risk_score"] >= 85
 
+
+def test_nat64_rfc6052_allows_public_ipv4_and_blocks_private_ipv4() -> None:
+    """NAT64 synthesized 64:ff9b::/96 must allow public IPv4 (Cloudflare/Vercel) while blocking 127.0.0.1/169.254.x."""
+    assert ssrf.is_public_ip("64:ff9b::6812:212d") is True  # 104.18.33.45 (Cloudflare public)
+    assert ssrf.is_public_ip("64:ff9b::7f00:1") is False  # 127.0.0.1 loopback
+    assert ssrf.is_public_ip("64:ff9b::a9fe:a9fe") is False  # 169.254.169.254 metadata
+    assert ssrf.assert_public_host("openai.example", resolver=lambda h: ["104.18.33.45", "64:ff9b::6812:212d"])
+    with pytest.raises(ssrf.UnsafeTargetError):
+        ssrf.assert_public_host("rebind-nat64.example", resolver=lambda h: ["104.18.33.45", "64:ff9b::7f00:1"])
+
+
+def test_deep_reconciliation_clears_legitimate_non_tranco_and_flags_html_phishing() -> None:
+    """Legitimate non-Tranco site (.live, >60d old, clean TLS/DNS/redirects/TI) reconciles to SAFE_TO_VISIT."""
+    legit_enr = enrichment.build_enrichment(
+        "www.epic-sports.live",
+        raw_url="https://www.epic-sports.live/",
+        resolver=PUBLIC,
+        whois_client=lambda s, q: "refer: whois.fake.test\n" if s == "whois.iana.org" else "Creation Date: 2025-06-01T00:00:00Z\n",
+        tls_probe=lambda h, a: {"status": "ok", "verified": True, "issuer": "Google Trust Services", "cert_age_days": 60, "days_remaining": 60, "protocol": "TLSv1.3"},
+        redirect_requester=lambda u, ip, t: (200, {"strict-transport-security": "max-age=31536000"}),
+        threat_intel_providers=[
+            threat_intel.OpenPhishLocalProvider(transport=lambda m, u, h, b, t: (200, b"https://other-phish.invalid/\n")),
+            threat_intel.UrlhausPublicFeedProvider(transport=lambda m, u, h, b, t: (200, b"https://other-malware.invalid/bin\n")),
+        ],
+    )
+    evt = make_scan_event(verdict="SUSPICIOUS", risk_score=0.58)
+    evt["lexical_features"] = {
+        "is_ip_host": 0,
+        "is_punycode": 0,
+        "has_at_symbol": 0,
+        "brand_in_subdomain_or_path": 0,
+        "suspicious_keyword_count": 0,
+    }
+    res_clean = aggregator.decide(_ctx(evt, enrichment=legit_enr))
+    assert res_clean["unified_verdict"] == "SAFE_TO_VISIT"
+    assert res_clean["threat_risk_score"] < 20
+    assert any(a["id"] == "deep_verification_reconciled" for a in res_clean["decision"]["adjustments"])
+
+    # Meanwhile, URLhaus public feed hit MUST immediately block without needing an API key
+    mal_enr = enrichment.build_enrichment(
+        "clean-host-compromised.live",
+        raw_url="https://clean-host-compromised.live/payload.exe",
+        resolver=PUBLIC,
+        whois_client=lambda s, q: "refer: whois.fake.test\n" if s == "whois.iana.org" else "Creation Date: 2020-01-01T00:00:00Z\n",
+        tls_probe=lambda h, a: {"status": "ok", "verified": True, "issuer": "Let's Encrypt", "cert_age_days": 50, "days_remaining": 40},
+        redirect_requester=lambda u, ip, t: (200, {}),
+        threat_intel_providers=[
+            threat_intel.UrlhausPublicFeedProvider(
+                transport=lambda m, u, h, b, t: (200, b"https://clean-host-compromised.live/payload.exe\n")
+            )
+        ],
+    )
+    res_mal = aggregator.decide(_ctx(evt, enrichment=mal_enr))
+    assert res_mal["unified_verdict"] == "BLOCKED"
+    assert res_mal["threat_risk_score"] >= 85
+
+

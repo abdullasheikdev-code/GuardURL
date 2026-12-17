@@ -406,10 +406,10 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
         score = 0.85
         why_parts.append("Confirmed malicious threat intelligence enforced >=85/100 critical floor.")
 
-    threat_risk_score = int(round(score * 100))
-    risk_band = classify_risk_band(threat_risk_score, bands)
-    detection_confidence = _compute_detection_confidence(ctx, findings)
-
+    # Deep Verification Heuristic-Prior Reconciliation:
+    # If Fast Path flagged an unknown non-Tranco domain solely from TLD/lexical uncertainty (0.20..0.65)
+    # with ZERO brand, keyword, IP, punycode, HTML-credential, redirect, TLS, or TI threat indicators,
+    # AND live verification proved DNS, TLS, >=60d domain age, clean redirects, and active TI feeds:
     enr_dict = ctx.enrichment if isinstance(ctx.enrichment, dict) else {}
     raw_checks = enr_dict.get("checks") if isinstance(enr_dict.get("checks"), dict) else None
     if raw_checks is None and enr_dict:
@@ -428,6 +428,57 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
             "redirect_chain": {"status": red_s},
             "threat_intelligence": {"status": "DETECTED" if ti_d.get("confirmed_malicious") else ("PASSED" if ti_checked else "UNAVAILABLE")},
         }
+
+    lex = ctx.lexical_features or {}
+    clean_lexical_structure = (
+        float(lex.get("is_ip_host", 0)) == 0.0
+        and float(lex.get("is_punycode", 0)) == 0.0
+        and float(lex.get("has_at_symbol", 0)) == 0.0
+        and float(lex.get("brand_in_subdomain_or_path", 0)) == 0.0
+        and float(lex.get("suspicious_keyword_count", 0)) == 0.0
+    )
+    age_days = (enr_dict.get("whois") or {}).get("domain_age_days")
+    core_transport_and_intel_passed = bool(raw_checks) and all(
+        str((raw_checks.get(k) or {}).get("status", "")).upper() == "PASSED"
+        for k in ("dns", "tls", "redirect_chain", "threat_intelligence")
+    )
+    reg_check_status = str((raw_checks.get("domain_registration") or {}).get("status", "")).upper() if raw_checks else ""
+    reg_clean_for_recon = (
+        (reg_check_status == "PASSED" and isinstance(age_days, int) and age_days >= 60)
+        or reg_check_status == "UNAVAILABLE"
+    )
+    if (
+        not internal_target
+        and not confirmed_malicious_intel
+        and brand is None
+        and not has_negative_findings
+        and core_transport_and_intel_passed
+        and reg_clean_for_recon
+        and clean_lexical_structure
+        and 0.20 <= base_prob <= 0.65
+        and score > 0.16
+    ):
+        target_score = 0.14 if reg_check_status == "PASSED" else 0.16
+        recon_delta = round(target_score - score, 4)
+        score = target_score
+        adjustments.append(
+            {
+                "source": "deep_verification_reconciliation",
+                "id": "deep_verification_reconciled",
+                "delta": recon_delta,
+                "confidence": 88 if reg_check_status == "PASSED" else 72,
+            }
+        )
+        age_note = f"{age_days}-day registered domain, " if isinstance(age_days, int) else ""
+        why_parts.append(
+            f"Deep verification proved live DNS, valid TLS, {age_note}"
+            "clean redirects/HTML, and active threat feeds; lexical TLD heuristic prior superseded "
+            f"({round(recon_delta * 100.0, 1)} pts)."
+        )
+
+    threat_risk_score = int(round(score * 100))
+    risk_band = classify_risk_band(threat_risk_score, bands)
+    detection_confidence = _compute_detection_confidence(ctx, findings)
 
     unified = normalize_unified_verdict(
         stage="DEEP_ANALYSIS",

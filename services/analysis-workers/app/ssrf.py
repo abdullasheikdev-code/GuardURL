@@ -98,12 +98,21 @@ def parse_ip_flexible(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
     return None
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_IETF_PROT_NET = ipaddress.ip_network("192.0.0.0/24")
+
+
 def is_public_ip(value: str) -> bool:
     ip = parse_ip_flexible(value)
     if ip is None:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_WELL_KNOWN:
+            # RFC 6052 DNS64/NAT64 well-known prefix: validate the embedded IPv4 target.
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     if (
         ip.is_private
         or ip.is_loopback
@@ -114,9 +123,7 @@ def is_public_ip(value: str) -> bool:
     ):
         return False
     if isinstance(ip, ipaddress.IPv4Address):
-        if ip in ipaddress.ip_network("100.64.0.0/10"):  # CGNAT
-            return False
-        if ip in ipaddress.ip_network("192.0.0.0/24"):  # IETF protocol assignments
+        if ip in _CGNAT_NET or ip in _IETF_PROT_NET:
             return False
     return True
 

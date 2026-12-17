@@ -65,7 +65,7 @@ def default_http_transport(
     req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read(512_000)
+            return int(resp.status), resp.read(2_500_000)
     except urllib.error.HTTPError as err:
         return int(err.code), err.read(64_000) if hasattr(err, "read") else b""
 
@@ -466,11 +466,13 @@ class OpenPhishLocalProvider:
     def _load_live_entries(self) -> frozenset[str] | None:
         if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
             return None
+        use_shared_cache = self._transport is default_http_transport
         now = time.monotonic()
-        with OpenPhishLocalProvider._FEED_LOCK:
-            cached = OpenPhishLocalProvider._CACHED_ENTRIES
-            if cached and (now - cached[0]) < 21_600.0:
-                return cached[1]
+        if use_shared_cache:
+            with OpenPhishLocalProvider._FEED_LOCK:
+                cached = OpenPhishLocalProvider._CACHED_ENTRIES
+                if cached and (now - cached[0]) < 21_600.0:
+                    return cached[1]
         try:
             code, raw = _call_with_retry(
                 self._transport,
@@ -487,8 +489,9 @@ class OpenPhishLocalProvider:
                     if line.strip() and line.strip().startswith(("http://", "https://"))
                 )
                 if parsed:
-                    with OpenPhishLocalProvider._FEED_LOCK:
-                        OpenPhishLocalProvider._CACHED_ENTRIES = (time.monotonic(), parsed)
+                    if use_shared_cache:
+                        with OpenPhishLocalProvider._FEED_LOCK:
+                            OpenPhishLocalProvider._CACHED_ENTRIES = (time.monotonic(), parsed)
                     return parsed
         except (TimeoutError, OSError, urllib.error.URLError):
             pass
@@ -615,20 +618,94 @@ class CertTransparencyProvider:
         return res
 
 
+class UrlhausPublicFeedProvider:
+    """abuse.ch URLhaus public online malware feed (zero API key required, 1h TTL cache)."""
+
+    name = "urlhaus_public"
+    FEED_URL = "https://urlhaus.abuse.ch/downloads/text_online/"
+    _FEED_LOCK = threading.Lock()
+    _CACHED_ENTRIES: tuple[float, frozenset[str]] | None = None
+
+    def __init__(self, transport: HttpTransport = default_http_transport) -> None:
+        self._transport = transport
+
+    def _load_entries(self) -> frozenset[str] | None:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return None
+        use_shared_cache = self._transport is default_http_transport
+        now = time.monotonic()
+        if use_shared_cache:
+            with UrlhausPublicFeedProvider._FEED_LOCK:
+                cached = UrlhausPublicFeedProvider._CACHED_ENTRIES
+                if cached and (now - cached[0]) < 3600.0:
+                    return cached[1]
+        try:
+            code, raw = _call_with_retry(
+                self._transport,
+                "GET",
+                self.FEED_URL,
+                {"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "text/plain"},
+                None,
+                retries=0,
+            )
+            if code == 200 and raw:
+                parsed = frozenset(
+                    line.strip().rstrip("/").lower()
+                    for line in raw.decode("utf-8", errors="ignore").splitlines()
+                    if line.strip() and not line.startswith("#") and line.strip().startswith(("http://", "https://"))
+                )
+                if parsed:
+                    if use_shared_cache:
+                        with UrlhausPublicFeedProvider._FEED_LOCK:
+                            UrlhausPublicFeedProvider._CACHED_ENTRIES = (time.monotonic(), parsed)
+                    return parsed
+        except (TimeoutError, OSError, urllib.error.URLError):
+            pass
+        return None
+
+    def query(self, url: str) -> ProviderResult:
+        entries = self._load_entries()
+        if entries is None:
+            return ProviderResult(
+                self.name, "UNAVAILABLE", 0, "URLhaus public online feed unreachable", _now_iso()
+            )
+        norm = url.strip().rstrip("/").lower()
+        if norm in entries:
+            return ProviderResult(
+                self.name,
+                "CONFIRMED_MALICIOUS",
+                94,
+                "Exact match found in live abuse.ch URLhaus active malware feed",
+                _now_iso(),
+                freshness_seconds=0,
+                threat_type="malware_download",
+            )
+        return ProviderResult(
+            self.name,
+            "NO_MATCH",
+            72,
+            f"Checked {len(entries)} active URLhaus malware URLs — no match",
+            _now_iso(),
+            freshness_seconds=0,
+        )
+
+
 def query_threat_intelligence(
     url: str,
     *,
     providers: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Query all configured threat-intel providers and return normalized findings & availability."""
-    active_providers = providers or [
+    has_urlhaus_key = not _is_placeholder_key(os.environ.get("URLHAUS_AUTH_KEY", ""))
+    default_list: list[Any] = [
         OpenPhishLocalProvider(),
+        UrlhausProvider() if has_urlhaus_key else UrlhausPublicFeedProvider(),
         CertTransparencyProvider(),
-        UrlhausProvider(),
         PhishTankProvider(),
         GoogleSafeBrowsingProvider(),
         VirusTotalProvider(),
     ]
+    active_providers = providers or default_list
 
     results: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []

@@ -70,7 +70,19 @@ export interface DeepScanResponse {
     added_findings: Array<{ signal_id: string; source: string; risk_contribution: number }>;
   };
   enrichment: {
-    dns: { status: string; address_count?: number; reason?: string; error_kind?: string };
+    dns: {
+      status: string;
+      address_count?: number;
+      reason?: string;
+      error_kind?: string;
+      infrastructure?: {
+        has_ns?: boolean;
+        has_mx?: boolean;
+        has_spf?: boolean;
+        dnssec_validated?: boolean;
+        nameservers?: string[];
+      };
+    };
     tls: {
       status: string;
       verified?: boolean;
@@ -95,6 +107,17 @@ export interface DeepScanResponse {
       cross_domain?: boolean;
       redirect_to_private?: boolean;
       reason?: string;
+      http_security?: {
+        final_status?: number;
+        hsts?: boolean;
+        csp?: boolean;
+        x_frame_options?: string | null;
+        server?: string | null;
+        page_title?: string | null;
+        has_password_input?: boolean;
+        external_form_host?: string | null;
+        title_brand_mismatch?: string | null;
+      };
     };
     signals: Signal[];
   };
@@ -399,8 +422,52 @@ export function DeepAnalysisPanel({
                     : (data.enrichment.dns.error_kind ?? "Unresolved")}
               </div>
               <div className="mt-0.5 break-words text-xs text-slate-500">{data.host}</div>
+              {data.enrichment.dns.infrastructure && (
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {data.enrichment.dns.infrastructure.has_ns && (
+                    <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-800">NS</span>
+                  )}
+                  {data.enrichment.dns.infrastructure.has_mx && (
+                    <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-800">MX</span>
+                  )}
+                  {data.enrichment.dns.infrastructure.has_spf && (
+                    <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-800">SPF</span>
+                  )}
+                  {data.enrichment.dns.infrastructure.dnssec_validated && (
+                    <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-indigo-800">DNSSEC</span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
+
+          {data.enrichment.redirects?.http_security?.final_status && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700">
+              <div className="min-w-0 truncate">
+                <span className="font-bold text-[#062116]">Passive HTTP &amp; Content: </span>
+                <span>HTTP {data.enrichment.redirects.http_security.final_status}</span>
+                {data.enrichment.redirects.http_security.page_title && (
+                  <span className="text-slate-500"> · Title: &ldquo;{data.enrichment.redirects.http_security.page_title}&rdquo;</span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {data.enrichment.redirects.http_security.hsts && (
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-800">HSTS</span>
+                )}
+                {data.enrichment.redirects.http_security.csp && (
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-800">CSP</span>
+                )}
+                {data.enrichment.redirects.http_security.has_password_input && (
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-900">Password Form</span>
+                )}
+                {data.enrichment.redirects.http_security.title_brand_mismatch && (
+                  <span className="rounded-full bg-rose-100 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-800">
+                    Spoofs {data.enrichment.redirects.http_security.title_brand_mismatch}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {checksList.length > 0 && (
             <div className="rounded-2xl border border-slate-200 bg-white p-4">

@@ -107,6 +107,11 @@ def _parse_ip_flexible(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addre
     return None
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_IETF_PROT_NET = ipaddress.ip_network("192.0.0.0/24")
+
+
 def _is_private_or_reserved_ip(host: str) -> bool:
     clean = host.strip("[]").split("%", 1)[0].rstrip(".").lower()
     if not clean:
@@ -116,8 +121,11 @@ def _is_private_or_reserved_ip(host: str) -> bool:
     ip = _parse_ip_flexible(clean)
     if ip is None:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_WELL_KNOWN:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return bool(
         ip.is_private
         or ip.is_loopback
@@ -125,8 +133,7 @@ def _is_private_or_reserved_ip(host: str) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
-        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"))
-        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("192.0.0.0/24"))
+        or (isinstance(ip, ipaddress.IPv4Address) and (ip in _CGNAT_NET or ip in _IETF_PROT_NET))
     )
 
 

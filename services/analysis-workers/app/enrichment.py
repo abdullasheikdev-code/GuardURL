@@ -150,12 +150,25 @@ def probe_dns(
                 elif rec.get("status") not in {"NOT_CHECKED"}:
                     extra_records[rtype] = {"status": rec.get("status")}
 
+    txt_records = extra_records.get("TXT") if isinstance(extra_records.get("TXT"), list) else []
+    ns_records = extra_records.get("NS") if isinstance(extra_records.get("NS"), list) else []
+    mx_records = extra_records.get("MX") if isinstance(extra_records.get("MX"), list) else []
+    has_spf = any("v=spf1" in str(t).lower() for t in txt_records)
+    infra = {
+        "has_ns": len(ns_records) > 0,
+        "has_mx": len(mx_records) > 0,
+        "has_spf": has_spf,
+        "dnssec_validated": bool(dnssec_validated) if dnssec_validated is not None else False,
+        "nameservers": [str(n) for n in ns_records[:4]],
+    }
+
     out = {
         "status": "ok",
         "addresses": addresses[:8],
         "address_count": len(addresses),
         "records": extra_records,
         "dnssec_validated": dnssec_validated,
+        "infrastructure": infra,
     }
     _DNS_TTL_CACHE[clean] = (datetime.now(timezone.utc).timestamp(), dict(out))
     return out
@@ -180,52 +193,57 @@ def probe_tls(host: str, addresses: list[str], port: int = 443) -> dict[str, Any
         return {"status": "skipped", "reason": "no public address"}
 
     context = ssl.create_default_context()
-    try:
-        raw, pinned_ip = connect_pinned_public(
-            host, port, timeout=PROBE_TIMEOUT_SECONDS, resolver=lambda _: addresses
-        )
-        with raw, context.wrap_socket(raw, server_hostname=host) as tls:
-            cert = tls.getpeercert() or {}
-            issuer = _flatten_name(cert.get("issuer"))
-            subject = _flatten_name(cert.get("subject"))
-            sans = [str(val) for typ, val in (cert.get("subjectAltName") or ()) if typ == "DNS"]
-            not_before = _parse_cert_time(cert["notBefore"])
-            not_after = _parse_cert_time(cert["notAfter"])
-            now = _now()
-            days_remaining = (not_after - now).days
-            cert_age_days = max((now - not_before).days, 0)
-            validity_days = max((not_after - not_before).days, 0)
-            proto = tls.version()
+    last_tls_failure: dict[str, Any] = {"status": "failed", "reason": "https_unreachable"}
+    # Try up to 3 vetted public IPs (IPv4 preferred first) so a single slow edge POP doesn't drop HTTPS.
+    candidates = sorted(addresses, key=lambda addr: (":" in addr, addr))[:3]
+    for cand_ip in candidates:
+        try:
+            raw, pinned_ip = connect_pinned_public(
+                host, port, timeout=5.0, resolver=lambda _, c=cand_ip: [c]
+            )
+            with raw, context.wrap_socket(raw, server_hostname=host) as tls:
+                cert = tls.getpeercert() or {}
+                issuer = _flatten_name(cert.get("issuer"))
+                subject = _flatten_name(cert.get("subject"))
+                sans = [str(val) for typ, val in (cert.get("subjectAltName") or ()) if typ == "DNS"]
+                not_before = _parse_cert_time(cert["notBefore"])
+                not_after = _parse_cert_time(cert["notAfter"])
+                now = _now()
+                days_remaining = (not_after - now).days
+                cert_age_days = max((now - not_before).days, 0)
+                validity_days = max((not_after - not_before).days, 0)
+                proto = tls.version()
+                return {
+                    "status": "ok",
+                    "verified": True,
+                    "pinned_ip": pinned_ip,
+                    "issuer": issuer.get("organizationName") or issuer.get("commonName"),
+                    "subject": subject.get("commonName"),
+                    "san_domains": sans[:12],
+                    "hostname_matched": True,
+                    "expired": days_remaining < 0,
+                    "cert_age_days": cert_age_days,
+                    "days_remaining": days_remaining,
+                    "validity_period_days": validity_days,
+                    "protocol": proto,
+                }
+        except ssl.SSLCertVerificationError as exc:
+            msg = str(exc.verify_message or exc)
+            low = msg.lower()
             return {
                 "status": "ok",
-                "verified": True,
-                "pinned_ip": pinned_ip,
-                "issuer": issuer.get("organizationName") or issuer.get("commonName"),
-                "subject": subject.get("commonName"),
-                "san_domains": sans[:12],
-                "hostname_matched": True,
-                "expired": days_remaining < 0,
-                "cert_age_days": cert_age_days,
-                "days_remaining": days_remaining,
-                "validity_period_days": validity_days,
-                "protocol": proto,
+                "verified": False,
+                "expired": "expired" in low,
+                "hostname_mismatch": "hostname" in low or "mismatch" in low or "doesn't match" in low,
+                "verify_error": msg,
             }
-    except ssl.SSLCertVerificationError as exc:
-        msg = str(exc.verify_message or exc)
-        low = msg.lower()
-        return {
-            "status": "ok",
-            "verified": False,
-            "expired": "expired" in low,
-            "hostname_mismatch": "hostname" in low or "mismatch" in low or "doesn't match" in low,
-            "verify_error": msg,
-        }
-    except UnsafeTargetError as exc:
-        return {"status": "blocked", "reason": str(exc)}
-    except ssl.SSLError as exc:
-        return {"status": "failed", "reason": f"tls_error:{exc.__class__.__name__}"}
-    except (TimeoutError, OSError):
-        return {"status": "failed", "reason": "https_unreachable"}
+        except UnsafeTargetError as exc:
+            return {"status": "blocked", "reason": str(exc)}
+        except ssl.SSLError as exc:
+            last_tls_failure = {"status": "failed", "reason": f"tls_error:{exc.__class__.__name__}"}
+        except (TimeoutError, OSError):
+            last_tls_failure = {"status": "failed", "reason": "https_unreachable"}
+    return last_tls_failure
 
 
 # -------------------------------------------------------------------------------- RDAP & WHOIS
@@ -321,7 +339,7 @@ def probe_rdap(domain: str, transport: HttpTransport = default_http_transport) -
                     "User-Agent": "GuardURL-Inspector/1.0",
                 },
                 None,
-                4.0,
+                6.5,
             )
             last_exc = None
             break
@@ -457,6 +475,90 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_PW_INPUT_RE = re.compile(r"<input[^>]+type\s*=\s*['\"]?password['\"]?", re.IGNORECASE)
+_HTML_FORM_ACTION_RE = re.compile(r"<form[^>]+action\s*=\s*['\"](https?://[^'\">]+)['\"]", re.IGNORECASE)
+_PASSIVE_BRAND_TITLES: dict[str, tuple[str, ...]] = {
+    "paypal": ("paypal.com",),
+    "apple": ("apple.com", "icloud.com"),
+    "microsoft": ("microsoft.com", "live.com", "office.com", "outlook.com"),
+    "google": ("google.com",),
+    "amazon": ("amazon.com", "amazon.in", "amazon.co.uk", "aws.amazon.com"),
+    "netflix": ("netflix.com",),
+    "chase": ("chase.com", "jpmorganchase.com"),
+    "bank of america": ("bankofamerica.com",),
+}
+
+
+def _inspect_passive_http_security(url: str, pinned_ip: str, timeout: float = 3.5) -> dict[str, Any]:
+    """Read response security headers + max 32KB passive HTML from an SSRF-pinned IP without running JS."""
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "http").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+
+    conn: http.client.HTTPConnection = (
+        _PinnedHTTPSConnection(host, pinned_ip, port, timeout=timeout)
+        if scheme == "https"
+        else _PinnedHTTPConnection(pinned_ip, port, timeout=timeout)
+    )
+    try:
+        conn.request(
+            "GET",
+            target,
+            headers={
+                "Host": parts.netloc,
+                "User-Agent": "GuardURL-Inspector/1.0",
+                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        ctype = hdrs.get("content-type", "").lower()
+        body_text = ""
+        if 200 <= int(resp.status) < 400 and ("html" in ctype or not ctype):
+            body_text = resp.read(32_768).decode("utf-8", errors="replace")
+
+        title_match = _HTML_TITLE_RE.search(body_text)
+        page_title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:120] if title_match else ""
+        has_pw = bool(_HTML_PW_INPUT_RE.search(body_text))
+        reg = registered_domain(host)
+
+        external_form_host: str | None = None
+        for act_match in _HTML_FORM_ACTION_RE.finditer(body_text):
+            act_host = (urlsplit(act_match.group(1)).hostname or "").lower()
+            if act_host and registered_domain(act_host) != reg:
+                external_form_host = act_host
+                break
+
+        mismatched_brand: str | None = None
+        low_title = page_title.lower()
+        for brand_key, allowed_roots in _PASSIVE_BRAND_TITLES.items():
+            if brand_key in low_title and reg not in allowed_roots:
+                mismatched_brand = brand_key
+                break
+
+        return {
+            "final_status": int(resp.status),
+            "hsts": bool(hdrs.get("strict-transport-security")),
+            "csp": bool(hdrs.get("content-security-policy")),
+            "x_frame_options": hdrs.get("x-frame-options"),
+            "server": hdrs.get("server", "")[:60] or None,
+            "page_title": page_title or None,
+            "has_password_input": has_pw,
+            "external_form_host": external_form_host,
+            "title_brand_mismatch": mismatched_brand,
+        }
+    except (TimeoutError, OSError, http.client.HTTPException):
+        return {}
+    finally:
+        conn.close()
+
+
 def _default_redirect_requester(url: str, pinned_ip: str, timeout: int) -> tuple[int, dict[str, str]]:
     """Perform single-hop pinned-IP HTTP HEAD (with GET fallback) without DNS re-resolution."""
     parts = urlsplit(url)
@@ -530,7 +632,21 @@ def probe_redirects(
             hops.append({"url": current, "host": host, "blocked": blocked_or_failed_reason})
             break
         try:
-            code, hdrs = req_fn(current, ips[0], int(PROBE_TIMEOUT_SECONDS))
+            # Prefer IPv4 pinned address and try one fallback IP if the first times out cleanly.
+            last_req_exc: Exception | None = None
+            code = 0
+            hdrs: dict[str, str] = {}
+            used_ip = ips[0]
+            for cand_ip in ips[:2]:
+                try:
+                    code, hdrs = req_fn(current, cand_ip, int(max(PROBE_TIMEOUT_SECONDS, 5.0)))
+                    used_ip = cand_ip
+                    last_req_exc = None
+                    break
+                except (TimeoutError, OSError, urllib.error.URLError) as exc:
+                    last_req_exc = exc
+            if last_req_exc is not None:
+                raise last_req_exc
         except (TimeoutError, OSError, urllib.error.URLError) as exc:
             return {
                 "status": "UNAVAILABLE",
@@ -550,6 +666,10 @@ def probe_redirects(
             continue
         break
 
+    http_security: dict[str, Any] = {}
+    if requester is None and resolver is default_resolver and hops and "status" in hops[-1] and not blocked_or_failed_reason:
+        http_security = _inspect_passive_http_security(current, used_ip)
+
     if redirect_to_private or (blocked_or_failed_reason and ("non-public" in blocked_or_failed_reason or "internal" in blocked_or_failed_reason)):
         status = "DETECTED"
     elif blocked_or_failed_reason or not any("status" in h for h in hops):
@@ -565,6 +685,7 @@ def probe_redirects(
         "hop_count": max(0, sum(1 for h in hops if "status" in h) - 1),
         "cross_domain": cross_domain,
         "redirect_to_private": redirect_to_private,
+        "http_security": http_security,
     }
 
 
@@ -638,11 +759,12 @@ def derive_signals(enrichment: dict[str, Any]) -> list[Signal]:
                 )
             )
         elif age < 180:
+            # 30-180d alone is contextual infrastructure info; <30d triggers domain_very_new caution.
             signals.append(
                 Signal(
                     "domain_new",
-                    "medium",
-                    "Relatively new website",
+                    "info",
+                    "Recently registered domain (contextual)",
                     f"The domain was registered {age} days ago.",
                     source=reg_source,
                     category="domain_reputation",
@@ -747,6 +869,30 @@ def derive_signals(enrichment: dict[str, Any]) -> list[Signal]:
             )
         )
 
+    http_sec = redirects.get("http_security") or {}
+    if http_sec.get("title_brand_mismatch") and (http_sec.get("has_password_input") or http_sec.get("external_form_host")):
+        signals.append(
+            Signal(
+                "html_credential_bait_mismatch",
+                "high",
+                f"Credential form spoofing {str(http_sec['title_brand_mismatch']).title()}",
+                f"Rendered page title '{http_sec.get('page_title')}' requests credentials or posts form outside official brand domain.",
+                source="redirect_inspector",
+                category="brand_impersonation",
+            )
+        )
+    elif http_sec.get("external_form_host"):
+        signals.append(
+            Signal(
+                "external_form_submission",
+                "medium",
+                "HTML form submits to external domain",
+                f"Login/form action submits to third-party host ({http_sec['external_form_host']}).",
+                source="redirect_inspector",
+                category="phishing",
+            )
+        )
+
     return signals
 
 
@@ -758,6 +904,21 @@ def build_checks_matrix(enrichment: dict[str, Any]) -> dict[str, dict[str, Any]]
     whois = enrichment.get("whois", {})
     redirects = enrichment.get("redirects", {})
     intel = enrichment.get("threat_intel", {})
+    infra = dns.get("infrastructure") or {}
+    infra_flags = [
+        lbl
+        for key, lbl in (("has_ns", "NS"), ("has_mx", "MX"), ("has_spf", "SPF"), ("dnssec_validated", "DNSSEC"))
+        if infra.get(key)
+    ]
+    dns_base_detail = dns.get("reason") or f"{dns.get('address_count', 0)} public IP(s)"
+    if dns.get("status") == "ok" and infra_flags:
+        dns_base_detail = f"{dns_base_detail} · {'/'.join(infra_flags)}"
+
+    http_sec = redirects.get("http_security") or {}
+    sec_hdrs = [lbl for key, lbl in (("hsts", "HSTS"), ("csp", "CSP")) if http_sec.get(key)]
+    redir_detail = redirects.get("reason") or f"{redirects.get('hop_count', 0)} redirect hop(s)"
+    if redirects.get("status") in {"PASSED", "WARNING"} and http_sec.get("final_status"):
+        redir_detail = f"HTTP {http_sec['final_status']} · {redir_detail}" + (f" · {'/'.join(sec_hdrs)}" if sec_hdrs else "")
 
     dns_status = (
         "DETECTED"
@@ -803,10 +964,10 @@ def build_checks_matrix(enrichment: dict[str, Any]) -> dict[str, dict[str, Any]]
         intel_detail = f"{intel_detail} ({len(intel_unavail_list)} unconfigured/unavailable)"
 
     return {
-        "dns": {"status": dns_status, "detail": dns.get("reason") or f"{dns.get('address_count', 0)} public IP(s)", "timestamp": now_iso},
+        "dns": {"status": dns_status, "detail": dns_base_detail, "timestamp": now_iso},
         "tls": {"status": tls_status, "detail": tls.get("verify_error") or tls.get("issuer") or tls.get("reason") or "skipped", "timestamp": now_iso},
         "domain_registration": {"status": reg_status, "detail": whois.get("created") or whois.get("reason") or "unavailable", "timestamp": now_iso},
-        "redirect_chain": {"status": redirects.get("status", "NOT_CHECKED"), "detail": redirects.get("reason") or f"{redirects.get('hop_count', 0)} redirect hop(s)", "timestamp": now_iso},
+        "redirect_chain": {"status": redirects.get("status", "NOT_CHECKED"), "detail": redir_detail, "timestamp": now_iso},
         "threat_intelligence": {"status": intel_status, "detail": intel_detail, "timestamp": now_iso},
     }
 
