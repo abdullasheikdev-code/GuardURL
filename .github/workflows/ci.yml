@@ -132,7 +132,7 @@ jobs:
 
       - name: Set up Node.js
         if: ${{ steps.detect.outputs.has_code == 'true' }}
-        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.0.2
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v4.0.2
         with:
           node-version: "20"
 
