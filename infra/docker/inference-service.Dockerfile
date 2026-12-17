@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for GuardURL Phase 3 inference-service (<25ms p99 ONNX fast path)
-FROM python:3.11-slim AS builder
+FROM python:3.15-slim AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -17,7 +17,7 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install -r /build/requirements.txt \
     && /opt/venv/bin/pip install --no-deps --no-build-isolation -e /build/ml/features -e /build/libs/schemas
 
-FROM python:3.11-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/app/services/inference-service:/app/libs/schemas/python" \

@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for GuardURL CLIP ViT-B/32 Vision Brand Matcher (context: '.')
-FROM python:3.11.11-slim-bookworm AS builder
+FROM python:3.15.3-slim-bookworm AS builder
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -14,7 +14,7 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install -r /build/requirements.txt \
     && /opt/venv/bin/pip install --no-deps --no-build-isolation -e /build/libs/schemas
 
-FROM python:3.11.11-slim-bookworm AS runtime
+FROM python:3.15.3-slim-bookworm AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/app/services/vision-service:/app/libs/schemas/python" \
