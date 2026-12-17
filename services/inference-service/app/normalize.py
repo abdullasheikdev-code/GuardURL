@@ -45,11 +45,24 @@ class NormalizedUrl:
 
 
 def _is_private_or_reserved_ip(host: str) -> bool:
-    candidate = host.strip("[]")
+    candidate = host.strip("[]").split("%", 1)[0].lower()
+    if not candidate:
+        return False
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     try:
         ip = ipaddress.ip_address(candidate)
     except ValueError:
+        try:
+            if candidate.startswith("0x") or candidate.isdigit():
+                val = int(candidate, 16 if candidate.startswith("0x") else 10)
+                if 0 <= val <= 0xFFFFFFFF:
+                    ip = ipaddress.IPv4Address(val)
+        except ValueError:
+            pass
+    if ip is None:
         return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return bool(
         ip.is_private
         or ip.is_loopback
@@ -57,6 +70,7 @@ def _is_private_or_reserved_ip(host: str) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"))
     )
 
 

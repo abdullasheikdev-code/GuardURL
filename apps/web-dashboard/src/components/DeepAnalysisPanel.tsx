@@ -8,24 +8,56 @@ import {
   Globe2,
   Info,
   Loader2,
+  Lock,
   Microscope,
   ShieldAlert,
   ShieldCheck,
-  Lock,
 } from "lucide-react";
 
 interface Signal {
   id: string;
-  severity: "high" | "medium" | "info" | "positive";
+  signal_id?: string;
+  category?: string;
+  severity: "critical" | "high" | "medium" | "low" | "info" | "positive";
   title: string;
   detail: string;
+  source?: string;
+  confidence?: number;
+  risk_contribution?: number;
+  verified?: boolean;
+}
+
+interface CheckEntry {
+  status: "PASSED" | "WARNING" | "DETECTED" | "FAILED" | "UNAVAILABLE" | "NOT_CHECKED";
+  detail: string;
+  timestamp: string;
 }
 
 interface DeepScanResponse {
   host: string;
   fast_path_score: number;
+  model_probability?: number | null;
+  threat_risk_score?: number;
+  detection_confidence?: number;
+  classification?: string;
+  risk_band?: string;
+  model_version?: string;
+  evaluated_at?: string;
+  checks?: Record<string, CheckEntry>;
+  threat_intel?: {
+    providers_checked?: string[];
+    providers_unavailable?: string[];
+    confirmed_malicious?: boolean;
+  };
+  score_diff?: {
+    initial_score: number;
+    final_score: number;
+    delta: number;
+    why_changed: string;
+    added_findings: Array<{ signal_id: string; source: string; risk_contribution: number }>;
+  };
   enrichment: {
-    dns: { status: string; address_count?: number; reason?: string };
+    dns: { status: string; address_count?: number; reason?: string; error_kind?: string };
     tls: {
       status: string;
       verified?: boolean;
@@ -33,18 +65,21 @@ interface DeepScanResponse {
       days_remaining?: number;
       cert_age_days?: number;
       verify_error?: string;
+      protocol?: string;
     };
     whois: {
       status: string;
       registrar?: string | null;
       created?: string;
       domain_age_days?: number;
+      privacy_protected?: boolean;
     };
     signals: Signal[];
   };
   final_verdict: "BENIGN" | "SUSPICIOUS" | "PHISHING" | "MALICIOUS" | "UNKNOWN";
   final_risk_score: number;
   page_capture: { status: string; reason: string };
+  brand_check?: { status: string; reason: string };
   analysis_ms: number;
 }
 
@@ -53,42 +88,55 @@ const VERDICT_COPY: Record<
   { title: string; blurb: string; tone: string; Icon: typeof ShieldCheck }
 > = {
   BENIGN: {
-    title: "Looks safe after a deeper check",
-    blurb: "The website's history and security setup match a trustworthy site.",
+    title: "No known threats identified",
+    blurb:
+      "No known threats were identified by the checks completed. This does not guarantee the destination is safe.",
     tone: "border-emerald-200 bg-emerald-50 text-emerald-900",
     Icon: ShieldCheck,
   },
   SUSPICIOUS: {
-    title: "Proceed with caution",
-    blurb: "Some signals look unusual. Avoid entering passwords or payment details.",
+    title: "Suspicious indicators detected",
+    blurb:
+      "Suspicious structure or unverified infrastructure was detected. Avoid entering credentials or payment details.",
     tone: "border-amber-200 bg-amber-50 text-amber-900",
     Icon: AlertTriangle,
   },
   PHISHING: {
-    title: "Likely a phishing website",
-    blurb: "This site shows strong signs of impersonating a trusted service.",
+    title: "Threat indicators detected (Phishing)",
+    blurb: "Threat indicators detected. Avoid visiting this destination.",
     tone: "border-rose-200 bg-rose-50 text-rose-900",
     Icon: ShieldAlert,
   },
   MALICIOUS: {
-    title: "Dangerous website",
-    blurb: "Do not open this link. It should be blocked for your whole team.",
+    title: "Threat indicators detected (Malicious)",
+    blurb: "Threat indicators detected. Avoid visiting this destination.",
     tone: "border-rose-300 bg-rose-100 text-rose-950",
     Icon: ShieldAlert,
   },
   UNKNOWN: {
-    title: "Could not be confirmed",
-    blurb: "Not enough information was available to reach a confident decision.",
+    title: "Insufficient evidence",
+    blurb: "Unable to establish a reliable security verdict. Some checks could not be completed.",
     tone: "border-slate-200 bg-slate-50 text-slate-800",
     Icon: Info,
   },
 };
 
 const SEVERITY_STYLE: Record<Signal["severity"], { label: string; chip: string }> = {
-  high: { label: "High concern", chip: "bg-rose-100 text-rose-700 border-rose-200" },
-  medium: { label: "Worth noting", chip: "bg-amber-100 text-amber-800 border-amber-200" },
-  info: { label: "For your information", chip: "bg-slate-100 text-slate-600 border-slate-200" },
-  positive: { label: "Reassuring", chip: "bg-emerald-100 text-emerald-700 border-emerald-200" },
+  critical: { label: "Threat detected", chip: "bg-rose-200 text-rose-950 border-rose-300" },
+  high: { label: "High threat", chip: "bg-rose-100 text-rose-700 border-rose-200" },
+  medium: { label: "Suspicious / config", chip: "bg-amber-100 text-amber-800 border-amber-200" },
+  low: { label: "Low concern", chip: "bg-slate-100 text-slate-700 border-slate-200" },
+  info: { label: "Context", chip: "bg-slate-100 text-slate-600 border-slate-200" },
+  positive: { label: "Verified check", chip: "bg-emerald-100 text-emerald-700 border-emerald-200" },
+};
+
+const CHECK_BADGE: Record<CheckEntry["status"], string> = {
+  PASSED: "bg-emerald-100 text-emerald-800",
+  WARNING: "bg-amber-100 text-amber-900",
+  DETECTED: "bg-rose-100 text-rose-800",
+  FAILED: "bg-rose-50 text-rose-700",
+  UNAVAILABLE: "bg-slate-100 text-slate-600",
+  NOT_CHECKED: "bg-slate-100 text-slate-500",
 };
 
 function ageText(days?: number): string {
@@ -149,6 +197,11 @@ export function DeepAnalysisPanel({
   const copy = data ? VERDICT_COPY[data.final_verdict] : null;
   const tls = data?.enrichment.tls;
   const who = data?.enrichment.whois;
+  const threatScore100 = data ? (data.threat_risk_score ?? Math.round(data.final_risk_score * 100)) : 0;
+  const confidence100 = data?.detection_confidence ?? null;
+  const checksList = data?.checks ? Object.entries(data.checks) : [];
+  const checkedSources = data?.threat_intel?.providers_checked ?? [];
+  const unavailableSources = data?.threat_intel?.providers_unavailable ?? [];
 
   return (
     <section className="editorial-card p-5 sm:p-7" aria-live="polite">
@@ -160,8 +213,8 @@ export function DeepAnalysisPanel({
           <div>
             <h3 className="text-lg font-extrabold text-[#062116]">Deep Analysis</h3>
             <p className="mt-0.5 max-w-xl text-sm text-slate-600">
-              Looks up who registered the website, how old it is and whether its security
-              certificate can be trusted — without ever opening the page.
+              Inspects live DNS, TLS certificate chain, RDAP/WHOIS registration, and configured
+              threat-intelligence feeds without opening the destination in your browser.
             </p>
           </div>
         </div>
@@ -186,7 +239,7 @@ export function DeepAnalysisPanel({
       {state === "error" && (
         <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
           {errorDetail ??
-            "Deep analysis is temporarily unavailable. Your quick result above is still valid — please try again in a moment."}
+            "Deep analysis is temporarily unavailable. Please try again in a moment."}
         </div>
       )}
 
@@ -195,74 +248,123 @@ export function DeepAnalysisPanel({
           <div className={`flex flex-col gap-3 rounded-2xl border p-4 sm:flex-row sm:items-center ${copy.tone}`}>
             <copy.Icon className="h-8 w-8 shrink-0" />
             <div className="min-w-0 flex-1">
-              <div className="text-base font-extrabold">{copy.title}</div>
-              <div className="text-sm opacity-90">{copy.blurb}</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-base font-extrabold">{copy.title}</span>
+                {data.classification && (
+                  <span className="rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] font-bold">
+                    {data.classification}
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 text-sm opacity-90">{copy.blurb}</div>
             </div>
-            <div className="text-left text-xs font-semibold sm:text-right">
+            <div className="grid shrink-0 grid-cols-3 gap-3 text-center text-xs font-semibold sm:text-right">
               <div>
-                Quick check <span className="text-base font-extrabold">{Math.round(quickScore * 100)}</span>
-                <span className="opacity-70"> / 100</span>
+                <div className="text-[10px] uppercase opacity-75">Quick Score</div>
+                <span className="text-base font-extrabold">{Math.round(quickScore * 100)}</span>
+                <span className="opacity-70">/100</span>
               </div>
               <div>
-                After deep check{" "}
-                <span className="text-base font-extrabold">{Math.round(data.final_risk_score * 100)}</span>
-                <span className="opacity-70"> / 100</span>
+                <div className="text-[10px] uppercase opacity-75">Threat Risk</div>
+                <span className="text-base font-extrabold">{threatScore100}</span>
+                <span className="opacity-70">/100</span>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase opacity-75">Confidence</div>
+                <span className="text-base font-extrabold">
+                  {confidence100 !== null ? `${String(confidence100)}%` : "N/A"}
+                </span>
               </div>
             </div>
           </div>
+
+          {/* Transparent Score Change Provenance */}
+          {data.score_diff && (
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs text-slate-700">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#062116]">
+                <span>
+                  Score Progression: {data.score_diff.initial_score}/100 {"->"} {data.score_diff.final_score}/100 (
+                  {data.score_diff.delta >= 0 ? `+${String(data.score_diff.delta)}` : String(data.score_diff.delta)})
+                </span>
+                <span className="font-mono text-[11px] font-normal text-slate-500">
+                  Model p={data.model_probability !== null && data.model_probability !== undefined ? data.model_probability.toFixed(4) : "uncalibrated"} · v{data.model_version ?? "1.0.0"}
+                </span>
+              </div>
+              <p className="mt-1 text-slate-600">{data.score_diff.why_changed}</p>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4">
               <CalendarClock className="h-5 w-5 text-emerald-700" />
               <div className="mt-2 text-[11px] font-bold uppercase tracking-wide text-slate-400">
-                Website age
+                Domain registration (context)
               </div>
               <div className="font-extrabold text-[#062116]">{ageText(who.domain_age_days)}</div>
               <div className="mt-0.5 break-words text-xs text-slate-500">
                 {who.created ? `Registered ${who.created}` : "Registration date not published"}
                 {who.registrar ? ` · ${who.registrar}` : ""}
+                {who.privacy_protected ? " · Privacy-redacted" : ""}
               </div>
             </div>
             <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4">
               <Lock className="h-5 w-5 text-emerald-700" />
               <div className="mt-2 text-[11px] font-bold uppercase tracking-wide text-slate-400">
-                Security certificate
+                TLS certificate
               </div>
               <div className="font-extrabold text-[#062116]">
                 {tls.status !== "ok"
-                  ? "Not available"
+                  ? "Unavailable / Failed"
                   : tls.verified
-                    ? "Trusted"
-                    : "Not trusted"}
+                    ? "Valid & Trusted"
+                    : "Untrusted / Invalid"}
               </div>
               <div className="mt-0.5 break-words text-xs text-slate-500">
                 {tls.status !== "ok"
-                  ? "The site did not offer a secure connection."
+                  ? "Could not complete a trusted HTTPS handshake."
                   : tls.verified
-                    ? `Issued by ${tls.issuer ?? "a recognised authority"} · ${String(tls.days_remaining ?? 0)} days left`
-                    : (tls.verify_error ?? "Browsers would show a warning.")}
+                    ? `Issued by ${tls.issuer ?? "recognised CA"} · ${String(tls.days_remaining ?? 0)}d left${tls.protocol ? ` · ${tls.protocol}` : ""}`
+                    : (tls.verify_error ?? "Certificate validation failed.")}
               </div>
             </div>
             <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4">
               <Globe2 className="h-5 w-5 text-emerald-700" />
               <div className="mt-2 text-[11px] font-bold uppercase tracking-wide text-slate-400">
-                Hosting
+                DNS & Hosting
               </div>
               <div className="font-extrabold text-[#062116]">
                 {data.enrichment.dns.status === "ok"
-                  ? "Public website"
+                  ? `Public (${String(data.enrichment.dns.address_count ?? 1)} IP)`
                   : data.enrichment.dns.status === "blocked"
-                    ? "Private network"
-                    : "Does not exist"}
+                    ? "Blocked internal target"
+                    : (data.enrichment.dns.error_kind ?? "Unresolved")}
               </div>
               <div className="mt-0.5 break-words text-xs text-slate-500">{data.host}</div>
             </div>
           </div>
 
+          {checksList.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-500">
+                Verification Checks Executed
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {checksList.map(([name, info]) => (
+                  <div key={name} className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 text-xs">
+                    <span className="font-semibold capitalize text-slate-800">{name.replace(/_/g, " ")}</span>
+                    <span className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${CHECK_BADGE[info.status]}`}>
+                      {info.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {data.enrichment.signals.length > 0 && (
             <div>
               <div className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-500">
-                What we found
+                Evidence Findings
               </div>
               <ul className="space-y-2">
                 {data.enrichment.signals.map((s) => (
@@ -280,6 +382,12 @@ export function DeepAnalysisPanel({
                         {s.title}
                       </div>
                       <div className="mt-0.5 text-xs text-slate-600">{s.detail}</div>
+                      {s.source && (
+                        <div className="mt-1 font-mono text-[10px] text-slate-400">
+                          Source: {s.source}
+                          {typeof s.confidence === "number" ? ` · Confidence: ${String(s.confidence)}%` : ""}
+                        </div>
+                      )}
                     </div>
                     <span
                       className={`shrink-0 self-start rounded-full border px-2 py-0.5 text-[10px] font-bold ${SEVERITY_STYLE[s.severity].chip}`}
@@ -292,13 +400,18 @@ export function DeepAnalysisPanel({
             </div>
           )}
 
-          <div className="flex items-start gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-600">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-            <span>
-              Page screenshot and look-alike brand matching are not switched on in this
-              installation, so they were not part of this result. Completed in{" "}
-              {(data.analysis_ms / 1000).toFixed(1)}s.
-            </span>
+          <div className="flex flex-col gap-1.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-600">
+            <div className="flex items-start gap-2">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+              <span>
+                Checked feeds: {checkedSources.length > 0 ? checkedSources.join(", ") : "none active"}.{" "}
+                Unavailable / unconfigured: {unavailableSources.length > 0 ? unavailableSources.join(", ") : "none"}.
+              </span>
+            </div>
+            <div className="pl-6 text-[11px] text-slate-500">
+              {data.page_capture.reason} Completed in {(data.analysis_ms / 1000).toFixed(2)}s
+              {data.evaluated_at ? ` at ${data.evaluated_at}` : ""}.
+            </div>
           </div>
         </div>
       )}

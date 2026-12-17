@@ -9,12 +9,23 @@ Pipeline steps:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 from .auth import sanitize_url
 from .retriever import HybridCopilotRetriever
+
+_INJECTION_PATTERNS = re.compile(
+    r"(ignore (all |previous )?instructions|system\s*:|reveal (secret|token|jwt|key)|override verdict)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_untrusted_text(raw: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", raw).strip()
+    return _INJECTION_PATTERNS.sub("[FILTERED_UNTRUSTED_TEXT]", cleaned)
 
 
 @dataclass(slots=True)
@@ -57,11 +68,11 @@ def run_investigation_graph(
 ) -> dict[str, Any]:
     state = InvestigationState(
         tenant_id=tenant_id,
-        question=question.strip(),
-        target_url=sanitize_url(target_url.strip()) if target_url else None,
+        question=_sanitize_untrusted_text(question)[:2000],
+        target_url=_sanitize_untrusted_text(sanitize_url(target_url.strip())) if target_url else None,
         verdict=verdict.upper() if verdict else None,
         risk_score=risk_score,
-        signals=list(signals or []),
+        signals=[_sanitize_untrusted_text(s)[:120] for s in (signals or [])],
     )
 
     # Node 1: Classify Intent & extract clean host
@@ -134,10 +145,10 @@ def run_investigation_graph(
             if step not in seen_steps:
                 seen_steps.append(step)
     if state.signals:
-        seen_steps.append(
-            "Verified signals attached to this review: " + ", ".join(state.signals[:4]) + "."
-        )
-    state.checklist = seen_steps[:5]
+        sig_note = "Verified signals attached to this review: " + ", ".join(state.signals[:4]) + "."
+        state.checklist = seen_steps[:4] + [sig_note]
+    else:
+        state.checklist = seen_steps[:5]
 
     return {
         "advisory_only": True,

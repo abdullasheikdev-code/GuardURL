@@ -565,35 +565,13 @@ def apply_domain_safeguard(
         )
         return score, signals, note
 
-    # 3. Clean unknown HTTPS website safeguard (corrects Phase 2 Tranco bare-domain path bias)
+    # 3. Unknown domains outside curated and Tranco reputable lists are NEVER automatically
+    # classified as safe; keep calibrated ML probability + route ambiguous/abused-TLD domains
+    # without impersonation/keyword/port/encoding cues to slow-path inspection.
     sub_depth = len([lbl for lbl in comp.subdomain.split(".") if lbl]) if comp.subdomain else 0
     host_hyphens = comp.host.count("-")
     hex_chars = len(re.findall(r"%[0-9a-fA-F]{2}", comp.full_text)) * 3
     hex_ratio = hex_chars / max(1, len(comp.full_text))
-    if (
-        comp.scheme == "https"
-        and not comp.is_ip
-        and not signals.has_at_symbol
-        and not signals.is_punycode
-        and not is_shared
-        and not is_abused_tld
-        and signals.brand_risk_tier == "none"
-        and signals.suspicious_host_path_hits == 0
-        and not signals.open_redirect_untrusted
-        and sub_depth <= 2
-        and host_hyphens <= 2
-        and hex_ratio <= 0.03
-        and score < 0.78
-    ):
-        safe_cap = min(0.015, max(0.0, allow_threshold * 0.72))
-        if score > safe_cap:
-            score = round(safe_cap, 6)
-        return score, signals, "Clean HTTPS domain with zero phishing or impersonation indicators"
-
-    # 4. Ambiguous / abused-TLD slow-path review guardrail:
-    # When an external domain exceeds block_threshold purely due to TLD/shape priors (zero
-    # impersonation, credential keywords, explicit ports, IP/punycode, or encoding tricks),
-    # route to SUSPICIOUS (UNCERTAIN_SLOW_PATH) for deep inspection rather than hard 98/100 BLOCK.
     if (
         not comp.is_ip
         and not signals.has_at_symbol

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import time
@@ -37,6 +38,8 @@ class LoadedArtifacts:
     arch_uncertain_band: tuple[float, float]
     model_version: str | int
     loaded_at_epoch: float
+    onnx_sha256: str = ""
+    model_calibrated: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +144,7 @@ class FastPathModelEngine:
         if not self._thresholds_path.exists():
             raise FileNotFoundError(f"Thresholds config not found at {self._thresholds_path}")
 
+        onnx_sha256 = hashlib.sha256(self._onnx_path.read_bytes()).hexdigest()
         thresholds = json.loads(self._thresholds_path.read_text(encoding="utf-8"))
         feature_schema = load_feature_schema()
         schema_names = [
@@ -149,6 +153,16 @@ class FastPathModelEngine:
         ]
         if schema_names != list(FEATURE_NAMES):
             raise RuntimeError("Feature schema order mismatch with guardurl_features package")
+        if feature_schema.get("feature_version") != FEATURE_VERSION:
+            raise RuntimeError("Feature schema version mismatch with guardurl_features package")
+
+        model_version: str | int = FEATURE_VERSION
+        if self._export_summary_path.exists():
+            summary = json.loads(self._export_summary_path.read_text(encoding="utf-8"))
+            expected_sha = summary.get("onnx_sha256")
+            if expected_sha and expected_sha != onnx_sha256:
+                raise RuntimeError("ONNX artifact SHA-256 checksum mismatch against export_summary.json")
+            model_version = summary.get("mlflow_model_version") or FEATURE_VERSION
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
@@ -169,13 +183,18 @@ class FastPathModelEngine:
             allow_thr = float(thresholds["allow_threshold"])
             block_thr = float(thresholds["block_threshold"])
 
-        model_version: str | int = FEATURE_VERSION
-        if self._export_summary_path.exists():
-            summary = json.loads(self._export_summary_path.read_text(encoding="utf-8"))
-            model_version = summary.get("mlflow_model_version") or FEATURE_VERSION
+        cal_meta = dict(thresholds["calibration"])
+        cal_method = str(cal_meta.get("method", ""))
+        is_calibrated = cal_method in {"platt", "isotonic"} and (
+            ("coef" in cal_meta and "intercept" in cal_meta)
+            if cal_method == "platt"
+            else ("x_thresholds" in cal_meta and "y_thresholds" in cal_meta)
+        )
 
         # Pre-warm feature extractor (suffix list) and ONNX CPU execution graph
         warm_vec = np.asarray(extract(["https://guardurl.warmup.invalid/login"]), dtype=np.float32)
+        if not np.all(np.isfinite(warm_vec)):
+            raise RuntimeError("Non-finite values returned during feature extraction warmup")
         session.run(None, {input_name: warm_vec})
 
         loaded = LoadedArtifacts(
@@ -183,12 +202,14 @@ class FastPathModelEngine:
             input_name=input_name,
             feature_names=tuple(FEATURE_NAMES),
             feature_version=FEATURE_VERSION,
-            calibration=dict(thresholds["calibration"]),
+            calibration=cal_meta,
             allow_threshold=allow_thr,
             block_threshold=block_thr,
             arch_uncertain_band=arch_band,
             model_version=model_version,
             loaded_at_epoch=time.time(),
+            onnx_sha256=onnx_sha256,
+            model_calibrated=is_calibrated,
         )
         self._artifacts = loaded
         return loaded

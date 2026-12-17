@@ -784,7 +784,7 @@ def deep_scan(
     if not host:
         raise HTTPException(status_code=422, detail="Could not read a website address from that link.")
     t0 = time.perf_counter()
-    enrich = enrichment.build_enrichment(host)
+    enrich = enrichment.build_enrichment(host, raw_url=probe)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     ctx = aggregator.ScanContext(
@@ -797,23 +797,34 @@ def deep_scan(
         fast_verdict=fast["verdict"],
         fast_score=float(fast["calibrated_prob"]),
         lexical_features={f["name"]: f["value"] for f in fast["features"]},
+        model_calibrated=bool(fast.get("calibrated_prob") is not None),
     )
     ctx.enrichment = enrich
     outcome = aggregator.decide(ctx)
     return {
         "host": host,
         "fast_path_score": fast["calibrated_prob"],
+        "model_probability": outcome["model_probability"],
+        "threat_risk_score": outcome["threat_risk_score"],
+        "detection_confidence": outcome["detection_confidence"],
+        "classification": outcome["classification"],
+        "risk_band": outcome["risk_band"],
+        "model_version": fast.get("model_version", "1.0.0"),
+        "evaluated_at": enrich.get("collected_at"),
         "enrichment": enrich,
+        "checks": enrich.get("checks", {}),
+        "threat_intel": enrich.get("threat_intel", {}),
         "decision": outcome["decision"],
+        "score_diff": outcome["score_diff"],
         "final_verdict": outcome["verdict"],
         "final_risk_score": outcome["risk_score"],
         "page_capture": {
             "status": "unavailable",
-            "reason": "Live page capture is not enabled on this installation.",
+            "reason": "Public untrusted page capture is disabled unless SANDBOX_ISOLATION_VERIFIED=true.",
         },
         "brand_check": {
             "status": "unavailable",
-            "reason": "Visual brand matching needs page capture, which is not enabled.",
+            "reason": "Visual brand matching needs isolated page capture, which is disabled in this mode.",
         },
         "analysis_ms": round(elapsed_ms, 1),
     }

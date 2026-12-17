@@ -11,18 +11,40 @@ const SKIP_SCHEMES = new Set([
   "view-source:",
 ]);
 
-const INTERNAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const INTERNAL_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "169.254.169.254"]);
+const INTERNAL_SUFFIXES = [".local", ".internal", ".localhost", ".lan", ".corp", ".home.arpa"];
+
+function isPrivateOrInternalHost(hostname: string): boolean {
+  const h = hostname.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!h) return true;
+  if (INTERNAL_HOSTS.has(h)) return true;
+  if (INTERNAL_SUFFIXES.some((sfx) => h.endsWith(sfx))) return true;
+  if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
+    return true;
+  }
+  if (/^\d+$/.test(h) || /^0x[0-9a-f]+$/i.test(h)) return true;
+  const parts = h.split(".");
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+    const [a, b] = parts.map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
 
 /**
  * Returns true only for public http(s) URLs that should be intercepted before loading.
- * Browser internal pages and the local GuardURL dashboard itself are always skipped.
+ * Browser internal pages, RFC1918/metadata hosts, and loopback addresses are never transmitted.
  */
 export function shouldInspectUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (SKIP_SCHEMES.has(parsed.protocol)) return false;
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    if (INTERNAL_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    if (isPrivateOrInternalHost(parsed.hostname)) return false;
     return true;
   } catch {
     return false;

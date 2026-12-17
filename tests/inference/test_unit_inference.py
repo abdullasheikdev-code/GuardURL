@@ -653,7 +653,6 @@ def test_yahoo_ru_redirect_unwrapping_and_trusted_domain_postprocessing() -> Non
             "https://netflix.com/browse",
             "https://www.flipkart.com/search?q=iphone+15",
             "https://claude.ai/new",
-            "https://my-clean-startup.io/pricing",
             yahoo_redir,
         ):
             r = client.post("/v1/scan", json={"url": benign_url}, headers=hdr)
@@ -661,6 +660,17 @@ def test_yahoo_ru_redirect_unwrapping_and_trusted_domain_postprocessing() -> Non
             d = r.json()
             assert d["verdict"] == "ALLOW", (benign_url, d)
             assert d["calibrated_prob"] <= 0.15, (benign_url, d)
+
+        # Unknown websites outside verified lists are NEVER automatically forced to ALLOW/safe
+        r_unk = client.post("/v1/scan", json={"url": "https://my-clean-startup.io/pricing"}, headers=hdr)
+        assert r_unk.status_code == 200
+        d_unk = r_unk.json()
+        assert d_unk["trusted_root_domain"] is False
+
+        # Alternative IPv4 obfuscation formats targeting loopback must be blocked with 422
+        for ssrf_url in ("http://2130706433/admin", "http://0x7f000001/admin"):
+            r_ssrf = client.post("/v1/scan", json={"url": ssrf_url}, headers=hdr)
+            assert r_ssrf.status_code == 422, (ssrf_url, r_ssrf.text)
 
         for phish_url in (
             "https://amazon-login-verify.com",

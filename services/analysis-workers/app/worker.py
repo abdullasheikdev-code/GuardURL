@@ -7,6 +7,7 @@ Persists: scan_reports (via ScanReportWriter) for every final verdict.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import uuid
 from collections.abc import Callable
@@ -45,6 +46,8 @@ class SlowPathWorker:
         self._explain = explain
         self._enrich = enrich
         self.store = store or AggregationStore()
+        self._enrich_accepts_raw_url = "raw_url" in inspect.signature(enrich).parameters
+        self._finalized_ids: set[tuple[str, str]] = set()
 
     # ------------------------------------------------------------------ dispatch
     def handle(self, topic: str, payload: dict[str, Any]) -> None:
@@ -59,6 +62,10 @@ class SlowPathWorker:
 
     # ------------------------------------------------------------------ handlers
     def _on_scan(self, event: dict[str, Any]) -> None:
+        key = (event["tenant_id"], event["scan_id"])
+        if key in self._finalized_ids:
+            log.info("duplicate url.scan.requested scan_id=%s ignored", event["scan_id"])
+            return
         ctx = ScanContext(
             tenant_id=event["tenant_id"],
             scan_id=event["scan_id"],
@@ -70,7 +77,11 @@ class SlowPathWorker:
             fast_score=float(event["risk_score"]),
             lexical_features=event["lexical_features"],
         )
-        ctx.enrichment = self._enrich(event["normalized_host"])
+        ctx.enrichment = (
+            self._enrich(event["normalized_host"], raw_url=event["raw_url"])
+            if self._enrich_accepts_raw_url
+            else self._enrich(event["normalized_host"])
+        )
         ctx.shap_explanation = self._explain(event["lexical_features"])
         self.store.open(ctx)
         out = {
@@ -122,6 +133,9 @@ class SlowPathWorker:
 
     def _finalize(self, ctx: ScanContext) -> None:
         self.store.close(ctx.tenant_id, ctx.scan_id)
+        if len(self._finalized_ids) >= 4096:
+            self._finalized_ids.clear()
+        self._finalized_ids.add((ctx.tenant_id, ctx.scan_id))
         event = build_final_event(ctx)
         validate_event(TOPIC_FINAL, event)
         if self._writer is not None:

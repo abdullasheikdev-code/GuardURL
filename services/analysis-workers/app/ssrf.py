@@ -1,8 +1,12 @@
-"""Network-safety guard shared by every slow-path probe.
+"""Network-safety and anti-DNS-rebinding SSRF guard shared by every slow-path probe.
 
-Slow-path workers touch hostnames chosen by an attacker (they come from scanned URLs).
-Every outbound probe MUST pass through ``assert_public_host`` first so a crafted URL can never
-make GuardURL reach internal services, cloud metadata endpoints or loopback.
+Every outbound lookup validates:
+  * URL scheme (http/https only) and hostname bounds.
+  * Alternative/encoded IP representations (decimal integer, hex 0x7f000001, octal 0177.0.0.1).
+  * Loopback, RFC1918, link-local, CGNAT (100.64.0.0/10), IPv6 ULA/metadata (fd00:ec2::254),
+    IPv4-mapped IPv6, multicast, reserved, and unspecified addresses.
+  * Internal/cluster/cloud-metadata DNS names (.local, .internal, .svc, metadata.google.internal).
+  * Pinning TCP connections to the already-validated public IP to eliminate TOCTOU DNS rebinding.
 """
 
 from __future__ import annotations
@@ -13,7 +17,27 @@ from collections.abc import Callable
 
 Resolver = Callable[[str], list[str]]
 
-_BLOCKED_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".corp", ".home.arpa")
+_BLOCKED_SUFFIXES = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".lan",
+    ".corp",
+    ".home.arpa",
+    ".svc",
+    ".cluster.local",
+)
+
+_BLOCKED_EXACT_HOSTS = frozenset(
+    {
+        "localhost",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "169.254.169.254",
+    }
+)
 
 
 class UnsafeTargetError(ValueError):
@@ -25,46 +49,110 @@ def default_resolver(host: str) -> list[str]:
     return sorted({str(info[4][0]) for info in infos})
 
 
-def is_public_ip(value: str) -> bool:
+def parse_ip_flexible(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard, integer, hex, or octal IP literals cleanly without network calls."""
+    clean = raw_host.strip().strip("[]").split("%", 1)[0]
+    if not clean:
+        return None
     try:
-        ip = ipaddress.ip_address(value.split("%", 1)[0])
+        return ipaddress.ip_address(clean)
     except ValueError:
+        pass
+
+    # Pure decimal or hex integer IPv4 (e.g. 2130706433, 0x7f000001)
+    try:
+        if clean.lower().startswith("0x") or clean.isdigit():
+            val = int(clean, 16 if clean.lower().startswith("0x") else 10)
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+    except ValueError:
+        pass
+
+    # Dotted octal / hex IPv4 (e.g. 0177.0.0.1, 0x7f.0.0.1)
+    parts = clean.split(".")
+    if len(parts) == 4 and all(p for p in parts):
+        octets: list[int] = []
+        for p in parts:
+            try:
+                base = 16 if p.lower().startswith("0x") else (8 if len(p) > 1 and p.startswith("0") else 10)
+                num = int(p, base)
+            except ValueError:
+                octets = []
+                break
+            if not (0 <= num <= 255):
+                octets = []
+                break
+            octets.append(num)
+        if len(octets) == 4:
+            return ipaddress.IPv4Address(bytes(octets))
+
+    return None
+
+
+def is_public_ip(value: str) -> bool:
+    ip = parse_ip_flexible(value)
+    if ip is None:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return not (
+    if (
         ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
-        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"))
-    )
+    ):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in ipaddress.ip_network("100.64.0.0/10"):  # CGNAT
+            return False
+        if ip in ipaddress.ip_network("192.0.0.0/24"):  # IETF protocol assignments
+            return False
+    return True
 
 
 def assert_public_host(host: str, resolver: Resolver = default_resolver) -> list[str]:
-    """Return the public IPs for ``host`` or raise ``UnsafeTargetError``.
-
-    Literal IPs are checked directly; names are resolved and *every* answer must be public
-    (defends against DNS answers that mix public and internal addresses).
-    """
+    """Return validated public IPs for ``host`` or raise ``UnsafeTargetError``."""
     clean = host.strip().strip("[]").rstrip(".").lower()
     if not clean or len(clean) > 253:
         raise UnsafeTargetError("empty or oversized host")
-    if clean == "localhost" or clean.endswith(_BLOCKED_SUFFIXES):
+    if clean in _BLOCKED_EXACT_HOSTS or clean.endswith(_BLOCKED_SUFFIXES):
         raise UnsafeTargetError("internal-only hostname")
-    try:
-        ipaddress.ip_address(clean.split("%", 1)[0])
-        addresses = [clean]
-    except ValueError:
+
+    parsed_ip = parse_ip_flexible(clean)
+    if parsed_ip is not None:
+        addresses = [str(parsed_ip)]
+    else:
         try:
             addresses = resolver(clean)
         except OSError as exc:
             raise UnsafeTargetError(f"host does not resolve: {exc.__class__.__name__}") from exc
+
     if not addresses:
         raise UnsafeTargetError("host has no addresses")
     for address in addresses:
         if not is_public_ip(address):
             raise UnsafeTargetError("host resolves to a non-public address")
     return addresses
+
+
+def connect_pinned_public(
+    host: str,
+    port: int,
+    *,
+    timeout: float = 4.0,
+    resolver: Resolver = default_resolver,
+) -> tuple[socket.socket, str]:
+    """Resolve ``host`` via SSRF guard and connect TCP strictly to the vetted public IP."""
+    addresses = assert_public_host(host, resolver)
+    last_exc: OSError | None = None
+    for ip_str in addresses[:4]:
+        if not is_public_ip(ip_str):
+            raise UnsafeTargetError("non-public pinned IP")
+        try:
+            sock = socket.create_connection((ip_str, port), timeout=timeout)
+            return sock, ip_str
+        except OSError as exc:
+            last_exc = exc
+    raise last_exc or OSError("unable to connect to vetted public address")

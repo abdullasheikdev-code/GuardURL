@@ -68,7 +68,9 @@ chrome.webNavigation.onBeforeNavigate.addListener((details) => {
         await chrome.tabs.update(details.tabId, { url: warningUrl });
       }
     } catch {
-      // Fail open on transient network errors so browsing never locks up; popup shows status.
+      // Never block browsing or falsely claim SAFE on API outage: display neutral N/A badge.
+      await chrome.action.setBadgeText({ tabId: details.tabId, text: "N/A" });
+      await chrome.action.setBadgeBackgroundColor({ tabId: details.tabId, color: "#64748b" });
     }
   })();
 });

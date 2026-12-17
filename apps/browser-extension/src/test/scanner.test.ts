@@ -17,6 +17,13 @@ describe("browser-extension scanner", () => {
     assert.equal(shouldInspectUrl("about:blank"), false);
     assert.equal(shouldInspectUrl("http://127.0.0.1:3000/"), false);
     assert.equal(shouldInspectUrl("http://localhost:8085/health"), false);
+    assert.equal(shouldInspectUrl("http://10.0.0.5/internal"), false);
+    assert.equal(shouldInspectUrl("http://192.168.1.10/router"), false);
+    assert.equal(shouldInspectUrl("http://172.16.4.2/grafana"), false);
+    assert.equal(shouldInspectUrl("http://169.254.169.254/latest/meta-data/"), false);
+    assert.equal(shouldInspectUrl("http://2130706433/secret"), false);
+    assert.equal(shouldInspectUrl("http://0x7f000001/secret"), false);
+    assert.equal(shouldInspectUrl("http://payroll.corp/login"), false);
     assert.equal(shouldInspectUrl("not a url"), false);
   });
 

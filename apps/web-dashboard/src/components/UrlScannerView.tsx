@@ -129,15 +129,18 @@ function formatRelativeTime(epochSec: number): string {
 
 function verdictSummary(verdict: Verdict, result: FastPathScanResponse | null) {
   if (verdict === "ALLOW") {
+    const isVerified = Boolean(result?.trusted_root_domain || result?.policy_override === "TENANT_ALLOWLIST");
     return {
-      badge: "SAFE TO VISIT",
-      actionTaken: "Verified Clean",
+      badge: isVerified ? "SAFE TO VISIT" : "LOW FAST-PATH RISK",
+      actionTaken: isVerified ? "Verified Platform" : "No Known Threats Found",
       subtitle:
         result?.policy_override === "TENANT_ALLOWLIST"
           ? "Allowed automatically because your organization explicitly trusts this destination domain."
-          : "Safe to open — no credential theft, lookalike domain deception, or high-risk anomalies detected.",
+          : isVerified
+            ? "No known threats identified across verified platform reputation and fast lexical checks."
+            : "No known threats were identified by fast lexical checks. Destination is unverified — run Deep Analysis before signing in.",
       cardClass: "border-emerald-200 bg-gradient-to-br from-emerald-50/90 via-white to-white",
-      badgeClass: "bg-emerald-700 text-white",
+      badgeClass: isVerified ? "bg-emerald-700 text-white" : "bg-teal-700 text-white",
       accentStroke: "#059669",
       severityLabel: "Low Risk",
       Icon: ShieldCheck,
@@ -180,14 +183,10 @@ function buildEvidenceDrivers(
   const f = scan.lexical_features ?? {};
   const evidence: Array<{ title: string; detail: string; severity: "high" | "moderate" | "safe" }> = [];
 
-  if (scan.verdict === "ALLOW" && (scan.trusted_root_domain || scan.safeguard_note)) {
+  if (scan.verdict === "ALLOW" && scan.trusted_root_domain) {
     evidence.push({
-      title: scan.trusted_root_domain
-        ? "Verified Trusted Root Domain"
-        : "Verified Clean HTTPS Destination",
-      detail: scan.trusted_root_domain
-        ? `Confirmed HTTPS destination on verified platform (${scan.normalized_host}). Search queries and internal paths are safeguarded against false alerts.`
-        : `Confirmed HTTPS destination (${scan.normalized_host}) with zero brand impersonation, credential-bait phrasing, or high-risk domain anomalies.`,
+      title: "Verified Trusted Root Domain",
+      detail: `Confirmed HTTPS destination on verified platform (${scan.normalized_host}). Search queries and internal paths are safeguarded against false alerts.`,
       severity: "safe",
     });
     if (scan.redirect_unwrapped && scan.wrapper_host) {
