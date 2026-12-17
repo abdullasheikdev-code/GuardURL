@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for GuardURL Node/Express/Socket.IO Realtime Gateway (context: '.')
-FROM node:20.18.1-alpine3.20 AS build
+FROM node:24.1.0-alpine3.20 AS build
 WORKDIR /app
 
 COPY services/realtime-service/package.json services/realtime-service/package-lock.json ./
@@ -8,7 +8,7 @@ RUN npm ci
 COPY services/realtime-service ./
 RUN npm run build && npm prune --omit=dev
 
-FROM node:20.18.1-alpine3.20 AS runtime
+FROM node:24.1.0-alpine3.20 AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \

@@ -1,10 +1,10 @@
 # Multi-stage Dockerfile for GuardURL Next.js SOC Dashboard (build context: repo root '.')
-FROM node:20.18.1-alpine3.20 AS deps
+FROM node:24.1.0-alpine3.20 AS deps
 WORKDIR /app
 COPY apps/web-dashboard/package.json apps/web-dashboard/package-lock.json ./
 RUN npm ci
 
-FROM node:20.18.1-alpine3.20 AS build
+FROM node:24.1.0-alpine3.20 AS build
 WORKDIR /app
 
 ARG GUARDURL_WORKBENCH_API_URL=http://workbench-api:8000
@@ -25,7 +25,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY apps/web-dashboard ./
 RUN mkdir -p public && npm run build
 
-FROM node:20.18.1-alpine3.20 AS runtime
+FROM node:24.1.0-alpine3.20 AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
