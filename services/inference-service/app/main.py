@@ -410,7 +410,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         brand_risk_tier = "none"
         safeguard_note: str | None = None
 
-        if lookup.bloom_hit:
+        if norm.is_private_ip:
+            cache_tier = "SSRF_GUARD"
+            raw_prob = 1.0
+            cal_prob = 1.0
+            base_verdict = "BLOCK"
+            safeguard_note = (
+                "Blocked prohibited internal, loopback, private, or cloud-metadata destination (SSRF guard)."
+            )
+        elif lookup.bloom_hit:
             cache_tier = "BLOOM_HIT"
             raw_prob = 0.9999
             cal_prob = 0.9999
@@ -463,13 +471,35 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     lexical_features=lexical_features,
                 )
 
-        effective_verdict, kafka_verdict, policy_override = apply_tenant_policy_override(
-            global_verdict=base_verdict,
-            tenant_action=lookup.tenant_policy_action,
+        if norm.is_private_ip:
+            effective_verdict = "BLOCK"
+            kafka_verdict = "MALICIOUS"
+            policy_override = "SSRF_BLOCK"
+        else:
+            effective_verdict, kafka_verdict, policy_override = apply_tenant_policy_override(
+                global_verdict=base_verdict,
+                tenant_action=lookup.tenant_policy_action,
+            )
+
+        from guardurl_features import normalize_unified_verdict
+
+        unified = normalize_unified_verdict(
+            stage="FAST_PATH",
+            threat_risk_score=int(round(cal_prob * 100)),
+            calibrated_prob=cal_prob,
+            allow_threshold=allow_thr,
+            block_threshold=block_thr,
+            is_prohibited_internal=norm.is_private_ip,
+            internal_reason=safeguard_note if norm.is_private_ip else None,
+            bloom_hit=lookup.bloom_hit,
+            policy_override=policy_override,
+            brand_risk_tier=brand_risk_tier,
+            trusted_root_https=trusted_root_domain,
         )
 
         should_dispatch = (
-            policy_override != "TENANT_ALLOWLIST"
+            not norm.is_private_ip
+            and policy_override != "TENANT_ALLOWLIST"
             and (effective_verdict == "UNCERTAIN_SLOW_PATH" or cache_tier == "ONNX_COMPUTE")
         )
         t_kafka_0 = time.perf_counter()
@@ -546,6 +576,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "safeguard_note": safeguard_note,
             "verdict": effective_verdict,
             "global_verdict": base_verdict,
+            "unified_verdict": unified["unified_verdict"],
+            "verdict_reason": unified["verdict_reason"],
+            "threat_risk_score": unified["threat_risk_score"],
+            "evidence_confidence": unified["evidence_confidence"],
+            "verification_coverage": unified["verification_coverage"],
+            "confidence_explanation": unified["confidence_explanation"],
+            "checks_completed": unified["checks_completed"],
+            "checks_unavailable": unified["checks_unavailable"],
+            "is_prohibited_internal": norm.is_private_ip,
             "policy_override": policy_override,
             "policy_match": lookup.tenant_policy_match,
             "cache_tier": cache_tier,

@@ -46,11 +46,13 @@ class UnsafeTargetError(ValueError):
 
 def default_resolver(host: str) -> list[str]:
     infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    return sorted({str(info[4][0]) for info in infos})
+    ips = {str(info[4][0]) for info in infos}
+    # Prefer IPv4 addresses ahead of IPv6 so dual-stack hosts don't fail on IPv4-only networks.
+    return sorted(ips, key=lambda addr: (":" in addr, addr))
 
 
 def parse_ip_flexible(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """Parse standard, integer, hex, or octal IP literals cleanly without network calls."""
+    """Parse standard, integer, hex, octal, or short-form IP literals cleanly without network calls."""
     clean = raw_host.strip().strip("[]").split("%", 1)[0]
     if not clean:
         return None
@@ -68,23 +70,30 @@ def parse_ip_flexible(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
     except ValueError:
         pass
 
-    # Dotted octal / hex IPv4 (e.g. 0177.0.0.1, 0x7f.0.0.1)
+    # Dotted octal / hex / short-form POSIX IPv4 (e.g. 0177.0.0.1, 0x7f.0.0.1, 127.1, 10.1)
     parts = clean.split(".")
-    if len(parts) == 4 and all(p for p in parts):
-        octets: list[int] = []
-        for p in parts:
+    if 2 <= len(parts) <= 4 and all(p for p in parts):
+        if len(parts) == 4:
+            octets: list[int] = []
+            for p in parts:
+                try:
+                    base = 16 if p.lower().startswith("0x") else (8 if len(p) > 1 and p.startswith("0") else 10)
+                    num = int(p, base)
+                except ValueError:
+                    octets = []
+                    break
+                if not (0 <= num <= 255):
+                    octets = []
+                    break
+                octets.append(num)
+            if len(octets) == 4:
+                return ipaddress.IPv4Address(bytes(octets))
+        if all(all(ch in "0123456789abcdefABCDEFxX" for ch in p) for p in parts):
             try:
-                base = 16 if p.lower().startswith("0x") else (8 if len(p) > 1 and p.startswith("0") else 10)
-                num = int(p, base)
-            except ValueError:
-                octets = []
-                break
-            if not (0 <= num <= 255):
-                octets = []
-                break
-            octets.append(num)
-        if len(octets) == 4:
-            return ipaddress.IPv4Address(bytes(octets))
+                packed = socket.inet_aton(clean)
+                return ipaddress.IPv4Address(packed)
+            except OSError:
+                pass
 
     return None
 
@@ -147,7 +156,7 @@ def connect_pinned_public(
     """Resolve ``host`` via SSRF guard and connect TCP strictly to the vetted public IP."""
     addresses = assert_public_host(host, resolver)
     last_exc: OSError | None = None
-    for ip_str in addresses[:4]:
+    for ip_str in addresses[:8]:
         if not is_public_ip(ip_str):
             raise UnsafeTargetError("non-public pinned IP")
         try:

@@ -667,10 +667,29 @@ def test_yahoo_ru_redirect_unwrapping_and_trusted_domain_postprocessing() -> Non
         d_unk = r_unk.json()
         assert d_unk["trusted_root_domain"] is False
 
-        # Alternative IPv4 obfuscation formats targeting loopback must be blocked with 422
-        for ssrf_url in ("http://2130706433/admin", "http://0x7f000001/admin"):
+        # Alternative & direct SSRF targets targeting loopback / metadata / internal hosts MUST be BLOCKED
+        for ssrf_url in (
+            "http://2130706433/admin",
+            "http://0x7f000001/admin",
+            "http://0177.0.0.1/admin",
+            "http://127.1/admin",
+            "http://[::1]/admin",
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal/",
+        ):
             r_ssrf = client.post("/v1/scan", json={"url": ssrf_url}, headers=hdr)
-            assert r_ssrf.status_code == 422, (ssrf_url, r_ssrf.text)
+            assert r_ssrf.status_code == 200, (ssrf_url, r_ssrf.text)
+            d_ssrf = r_ssrf.json()
+            assert d_ssrf["verdict"] == "BLOCK", (ssrf_url, d_ssrf)
+            assert d_ssrf["unified_verdict"] == "BLOCKED", (ssrf_url, d_ssrf)
+            assert d_ssrf["is_prohibited_internal"] is True, (ssrf_url, d_ssrf)
+            assert d_ssrf["threat_risk_score"] == 100, (ssrf_url, d_ssrf)
+            assert d_ssrf["cache_tier"] == "SSRF_GUARD", (ssrf_url, d_ssrf)
+            assert d_ssrf["slow_path_dispatch"]["dispatched"] is False, (ssrf_url, d_ssrf)
+
+        # Quick Scan alone NEVER certifies SAFE_TO_VISIT without Deep Verification checks
+        assert d_unk["unified_verdict"] != "SAFE_TO_VISIT"
+        assert d_unk["verification_coverage"] < 50
 
         for phish_url in (
             "https://amazon-login-verify.com",

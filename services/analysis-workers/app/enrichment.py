@@ -8,15 +8,18 @@ Every probe:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -51,18 +54,31 @@ def _now_iso() -> str:
 
 # --------------------------------------------------------------------------------------- DNS
 _DNS_TTL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_RDAP_TTL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def _default_doh_record_lookup(domain: str, rtype: str) -> dict[str, Any]:
-    """Query DNS record types via DoH only when GUARDURL_ENABLE_DOH=true."""
-    if os.environ.get("GUARDURL_ENABLE_DOH", "").strip().lower() != "true":
+    """Query DNS record types via DoH (enabled by default unless GUARDURL_ENABLE_DOH=false)."""
+    if os.environ.get("GUARDURL_ENABLE_DOH", "true").strip().lower() == "false":
         return {"status": "NOT_CHECKED", "records": []}
-    url = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(domain)}&type={urllib.parse.quote(rtype)}"
-    req = urllib.request.Request(url, headers={"Accept": "application/dns-json"}, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT_SECONDS) as resp:
-            payload = json.loads(resp.read(64_000).decode("utf-8"))
-    except (TimeoutError, OSError, ValueError):
+    endpoints = (
+        f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(domain)}&type={urllib.parse.quote(rtype)}",
+        f"https://dns.google/resolve?name={urllib.parse.quote(domain)}&type={urllib.parse.quote(rtype)}",
+    )
+    payload: dict[str, Any] | None = None
+    for endpoint in endpoints:
+        req = urllib.request.Request(
+            endpoint,
+            headers={"Accept": "application/dns-json", "User-Agent": "GuardURL-DNS/1.0"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                payload = json.loads(resp.read(64_000).decode("utf-8"))
+            break
+        except (TimeoutError, OSError, ValueError):
+            continue
+    if payload is None:
         return {"status": "UNAVAILABLE", "records": []}
     rcode = int(payload.get("Status", -1))
     if rcode == 3:
@@ -112,14 +128,27 @@ def probe_dns(
     extra_records: dict[str, Any] = {"A": ipv4[:8], "AAAA": ipv6[:8]}
     dnssec_validated: bool | None = None
 
-    for rtype in ("MX", "NS", "TXT", "CNAME", "SOA"):
-        rec = record_resolver(clean, rtype)
-        if rec.get("status") == "OK":
-            extra_records[rtype] = rec.get("records", [])
-            if "ad_dnssec" in rec:
-                dnssec_validated = bool(rec["ad_dnssec"])
-        elif rec.get("status") not in {"NOT_CHECKED"}:
-            extra_records[rtype] = {"status": rec.get("status")}
+    # Only call live network DoH when using default_resolver or when a custom record_resolver is injected.
+    run_extra = (
+        record_resolver is not _default_doh_record_lookup
+        or resolver is default_resolver
+        or os.environ.get("GUARDURL_ENABLE_DOH", "").strip().lower() == "true"
+    )
+    if run_extra:
+        rtypes = ("MX", "NS", "TXT", "CNAME", "SOA")
+        with ThreadPoolExecutor(max_workers=len(rtypes)) as pool:
+            futs = {rt: pool.submit(record_resolver, clean, rt) for rt in rtypes}
+            for rtype, fut in futs.items():
+                try:
+                    rec = fut.result(timeout=3.5)
+                except Exception:
+                    rec = {"status": "UNAVAILABLE", "records": []}
+                if rec.get("status") == "OK":
+                    extra_records[rtype] = rec.get("records", [])
+                    if "ad_dnssec" in rec:
+                        dnssec_validated = bool(rec["ad_dnssec"])
+                elif rec.get("status") not in {"NOT_CHECKED"}:
+                    extra_records[rtype] = {"status": rec.get("status")}
 
     out = {
         "status": "ok",
@@ -274,19 +303,37 @@ def registered_domain(host: str) -> str:
 
 def probe_rdap(domain: str, transport: HttpTransport = default_http_transport) -> dict[str, Any]:
     """Query public RDAP for structured registration dates without inventing unavailable fields."""
-    if os.environ.get("GUARDURL_ENABLE_LIVE_RDAP", "true").strip().lower() != "true":
+    if os.environ.get("GUARDURL_ENABLE_LIVE_RDAP", "true").strip().lower() == "false":
         return {"status": "unavailable", "reason": "rdap disabled"}
-    try:
-        code, raw = transport(
-            "GET",
-            f"https://rdap.org/domain/{urllib.parse.quote(domain)}",
-            {"Accept": "application/rdap+json, application/json"},
-            None,
-            PROBE_TIMEOUT_SECONDS,
-        )
-    except (TimeoutError, OSError, urllib.error.URLError):
+    cached = _RDAP_TTL_CACHE.get(domain)
+    if cached and (time.monotonic() - cached[0]) < 300.0:
+        return dict(cached[1])
+    code = 0
+    raw = b""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            code, raw = transport(
+                "GET",
+                f"https://rdap.org/domain/{urllib.parse.quote(domain)}",
+                {
+                    "Accept": "application/rdap+json, application/json",
+                    "User-Agent": "GuardURL-Inspector/1.0",
+                },
+                None,
+                4.0,
+            )
+            last_exc = None
+            break
+        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.15)
+    if last_exc is not None:
         return {"status": "unavailable", "reason": "rdap unreachable"}
 
+    if code == 404:
+        return {"status": "unavailable", "source": "rdap_registry", "reason": "domain not registered (rdap 404)"}
     if code == 429:
         return {"status": "unavailable", "reason": "rdap rate limited"}
     if code != 200:
@@ -323,9 +370,14 @@ def probe_rdap(domain: str, transport: HttpTransport = default_http_transport) -
             privacy = True
 
     if created is None:
-        return {"status": "unavailable", "reason": "rdap omitted registration date", "privacy_protected": privacy}
+        return {
+            "status": "unavailable",
+            "source": "rdap_registry",
+            "reason": "rdap omitted registration date",
+            "privacy_protected": privacy,
+        }
 
-    return {
+    out = {
         "status": "ok",
         "source": "rdap_registry",
         "registered_domain": domain,
@@ -335,6 +387,8 @@ def probe_rdap(domain: str, transport: HttpTransport = default_http_transport) -
         "expires": expires.date().isoformat() if expires else None,
         "privacy_protected": privacy,
     }
+    _RDAP_TTL_CACHE[domain] = (time.monotonic(), dict(out))
+    return out
 
 
 def probe_whois(
@@ -346,10 +400,16 @@ def probe_whois(
     if re.fullmatch(r"[\d.:]+", domain):
         return {"status": "skipped", "reason": "ip address host"}
 
+    # Try structured HTTPS RDAP first for live queries unless a unit test injected a mock WHOIS client.
+    rdap_result: dict[str, Any] | None = None
     if rdap_transport is not None:
-        rdap = probe_rdap(domain, rdap_transport)
-        if rdap.get("status") == "ok":
-            return rdap
+        rdap_result = probe_rdap(domain, rdap_transport)
+        if rdap_result.get("status") == "ok":
+            return rdap_result
+    elif client is _raw_whois:
+        rdap_result = probe_rdap(domain)
+        if rdap_result.get("status") == "ok" or rdap_result.get("reason") == "domain not registered (rdap 404)":
+            return rdap_result
 
     tld = domain.rsplit(".", 1)[-1]
     try:
@@ -358,31 +418,81 @@ def probe_whois(
         server = refer.group(1) if refer else "whois.iana.org"
         result = parse_whois(client(server, domain))
         result["registered_domain"] = domain
+        if result.get("status") != "ok" and rdap_result and rdap_result.get("privacy_protected"):
+            result["privacy_protected"] = True
         return result
     except (TimeoutError, OSError):
-        if rdap_transport is None and client is _raw_whois:
-            rdap = probe_rdap(domain)
-            if rdap.get("status") == "ok":
-                return rdap
+        if rdap_result and rdap_result.get("reason"):
+            return rdap_result
         return {"status": "unavailable", "reason": "registry lookup unreachable"}
 
 
 # --------------------------------------------------------------------------- Redirect Chain
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection pinned directly to an SSRF-verified public IP address."""
+
+    def __init__(self, pinned_ip: str, port: int, timeout: float) -> None:
+        super().__init__(pinned_ip, port=port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS/1.1 connection pinned to verified public IP while validating SNI + hostname."""
+
+    def __init__(self, host_sni: str, pinned_ip: str, port: int, timeout: float) -> None:
+        ctx = ssl.create_default_context()
+        super().__init__(pinned_ip, port=port, timeout=timeout, context=ctx)
+        self._host_sni = host_sni
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self._host_sni)
+        except Exception:
+            raw.close()
+            raise
 
 
 def _default_redirect_requester(url: str, pinned_ip: str, timeout: int) -> tuple[int, dict[str, str]]:
-    """Perform single-hop HTTP HEAD/GET without automatic redirect following."""
+    """Perform single-hop pinned-IP HTTP HEAD (with GET fallback) without DNS re-resolution."""
     parts = urlsplit(url)
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "GuardURL-Inspector/1.0"})
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            return int(resp.status), {k.lower(): v for k, v in resp.headers.items()}
-    except urllib.error.HTTPError as err:
-        return int(err.code), {k.lower(): v for k, v in (err.headers or {}).items()}
+    scheme = (parts.scheme or "http").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+
+    for method in ("HEAD", "GET"):
+        conn: http.client.HTTPConnection = (
+            _PinnedHTTPSConnection(host, pinned_ip, port, timeout=float(timeout))
+            if scheme == "https"
+            else _PinnedHTTPConnection(pinned_ip, port, timeout=float(timeout))
+        )
+        try:
+            conn.request(
+                method,
+                target,
+                headers={
+                    "Host": parts.netloc,
+                    "User-Agent": "GuardURL-Inspector/1.0",
+                    "Accept": "*/*",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            code = int(resp.status)
+            if method == "HEAD" and code in {403, 405, 501}:
+                continue
+            return code, hdrs
+        finally:
+            conn.close()
+    return 405, {}
 
 
 def probe_redirects(
@@ -395,7 +505,10 @@ def probe_redirects(
     """Inspect redirect chain safely hop-by-hop, validating every destination IP against SSRF."""
     if not url or not url.lower().startswith(("http://", "https://")):
         return {"status": "NOT_CHECKED", "hops": [], "cross_domain": False}
-    if requester is None and os.environ.get("GUARDURL_ENABLE_LIVE_REDIRECT_PROBE", "false").lower() != "true":
+    if requester is None and (
+        os.environ.get("GUARDURL_ENABLE_LIVE_REDIRECT_PROBE", "true").strip().lower() == "false"
+        or resolver is not default_resolver
+    ):
         return {"status": "NOT_CHECKED", "reason": "live redirect fetch disabled", "hops": [], "cross_domain": False}
 
     req_fn = requester or _default_redirect_requester
@@ -404,6 +517,7 @@ def probe_redirects(
     initial_reg = registered_domain((urlsplit(url).hostname or "").lower())
     cross_domain = False
     redirect_to_private = False
+    blocked_or_failed_reason: str | None = None
 
     for hop_idx in range(max_hops):
         parts = urlsplit(current)
@@ -412,7 +526,8 @@ def probe_redirects(
             ips = assert_public_host(host, resolver)
         except UnsafeTargetError as exc:
             redirect_to_private = hop_idx > 0
-            hops.append({"url": current, "host": host, "blocked": str(exc)})
+            blocked_or_failed_reason = str(exc)
+            hops.append({"url": current, "host": host, "blocked": blocked_or_failed_reason})
             break
         try:
             code, hdrs = req_fn(current, ips[0], int(PROBE_TIMEOUT_SECONDS))
@@ -435,11 +550,19 @@ def probe_redirects(
             continue
         break
 
-    status = "DETECTED" if redirect_to_private else ("WARNING" if (cross_domain or len(hops) > 2) else "PASSED")
+    if redirect_to_private or (blocked_or_failed_reason and ("non-public" in blocked_or_failed_reason or "internal" in blocked_or_failed_reason)):
+        status = "DETECTED"
+    elif blocked_or_failed_reason or not any("status" in h for h in hops):
+        status = "FAILED"
+    elif cross_domain or len(hops) > 2:
+        status = "WARNING"
+    else:
+        status = "PASSED"
     return {
         "status": status,
+        "reason": blocked_or_failed_reason,
         "hops": hops,
-        "hop_count": max(0, len(hops) - 1),
+        "hop_count": max(0, sum(1 for h in hops if "status" in h) - 1),
         "cross_domain": cross_domain,
         "redirect_to_private": redirect_to_private,
     }
@@ -663,19 +786,28 @@ def build_checks_matrix(enrichment: dict[str, Any]) -> dict[str, dict[str, Any]]
             else ("PASSED" if whois.get("status") == "ok" else "UNAVAILABLE")
         )
     )
-    intel_checked = bool(intel.get("providers_checked"))
+    intel_checked_list = list(intel.get("providers_checked") or [])
+    intel_unavail_list = list(intel.get("providers_unavailable") or [])
+    intel_checked = bool(intel_checked_list)
     intel_status = (
         "DETECTED"
         if intel.get("confirmed_malicious")
         else ("PASSED" if intel_checked else "UNAVAILABLE")
     )
+    intel_detail = (
+        f"Checked: {', '.join(intel_checked_list)}"
+        if intel_checked_list
+        else "No active threat feeds reached"
+    )
+    if intel_unavail_list:
+        intel_detail = f"{intel_detail} ({len(intel_unavail_list)} unconfigured/unavailable)"
 
     return {
         "dns": {"status": dns_status, "detail": dns.get("reason") or f"{dns.get('address_count', 0)} public IP(s)", "timestamp": now_iso},
         "tls": {"status": tls_status, "detail": tls.get("verify_error") or tls.get("issuer") or tls.get("reason") or "skipped", "timestamp": now_iso},
         "domain_registration": {"status": reg_status, "detail": whois.get("created") or whois.get("reason") or "unavailable", "timestamp": now_iso},
         "redirect_chain": {"status": redirects.get("status", "NOT_CHECKED"), "detail": redirects.get("reason") or f"{redirects.get('hop_count', 0)} redirect hop(s)", "timestamp": now_iso},
-        "threat_intelligence": {"status": intel_status, "detail": f"{len(intel.get('providers_checked', []))} feed(s) queried", "timestamp": now_iso},
+        "threat_intelligence": {"status": intel_status, "detail": intel_detail, "timestamp": now_iso},
     }
 
 
@@ -692,18 +824,55 @@ def build_enrichment(
 ) -> dict[str, Any]:
     dns = probe_dns(host, resolver, record_resolver)
     addresses = dns.get("addresses", [])
-    tls = tls_probe(host, addresses) if dns["status"] == "ok" else {"status": "skipped"}
-    whois = probe_whois(host, whois_client) if dns["status"] != "blocked" else {"status": "skipped"}
-    redirects = probe_redirects(raw_url or "", resolver=resolver, requester=redirect_requester) if raw_url else {
-        "status": "NOT_CHECKED",
-        "hops": [],
-        "cross_domain": False,
-    }
-    threat_intel = (
-        query_threat_intelligence(raw_url, providers=threat_intel_providers)
-        if raw_url
-        else {"providers": [], "providers_checked": [], "providers_unavailable": [], "confirmed_malicious": False, "findings": []}
-    )
+
+    if dns["status"] == "blocked":
+        tls: dict[str, Any] = {"status": "skipped", "reason": "blocked internal target"}
+        whois: dict[str, Any] = {"status": "skipped", "reason": "blocked internal target"}
+        redirects: dict[str, Any] = {
+            "status": "DETECTED",
+            "hops": [],
+            "hop_count": 0,
+            "cross_domain": False,
+            "redirect_to_private": False,
+            "reason": dns.get("reason") or "blocked internal target",
+        }
+        threat_intel: dict[str, Any] = {
+            "providers": [],
+            "providers_checked": [],
+            "providers_unavailable": [],
+            "confirmed_malicious": False,
+            "findings": [],
+        }
+    else:
+        # Execute independent network probes concurrently to keep live deep scans fast.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tls_fut = pool.submit(tls_probe, host, addresses) if dns["status"] == "ok" else None
+            whois_fut = pool.submit(probe_whois, host, whois_client)
+            redir_fut = (
+                pool.submit(probe_redirects, raw_url or "", resolver=resolver, requester=redirect_requester)
+                if raw_url
+                else None
+            )
+            ti_target = raw_url or f"https://{host}/"
+            ti_fut = (
+                pool.submit(query_threat_intelligence, ti_target, providers=threat_intel_providers)
+                if (raw_url or threat_intel_providers is not None)
+                else None
+            )
+
+            tls = tls_fut.result() if tls_fut is not None else {"status": "skipped", "reason": "host unresolved"}
+            whois = whois_fut.result()
+            redirects = (
+                redir_fut.result()
+                if redir_fut is not None
+                else {"status": "NOT_CHECKED", "hops": [], "cross_domain": False}
+            )
+            threat_intel = (
+                ti_fut.result()
+                if ti_fut is not None
+                else {"providers": [], "providers_checked": [], "providers_unavailable": [], "confirmed_malicious": False, "findings": []}
+            )
+
     enrichment: dict[str, Any] = {
         "dns": dns,
         "tls": tls,

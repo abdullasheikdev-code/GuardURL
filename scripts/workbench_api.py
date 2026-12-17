@@ -586,6 +586,7 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
     normalizer = _load_normalizer()
     redirect_unwrapped = False
     wrapper_host: str | None = None
+    is_private_ip = False
     try:
         canon = normalizer.canonicalize_url(raw_url)
         normalized_url: str | None = canon.normalized_url
@@ -593,6 +594,7 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         url_hash = canon.url_hash
         redirect_unwrapped = bool(canon.redirect_unwrapped)
         wrapper_host = canon.wrapper_host
+        is_private_ip = bool(canon.is_private_ip)
         target_for_ml = canon.normalized_url
     except ValueError:
         norm_pair = normalize_url(raw_url)
@@ -628,6 +630,8 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         allow_thr = float(thr_cfg["allow_threshold"])
         block_thr = float(thr_cfg["block_threshold"])
 
+    from guardurl_features import normalize_unified_verdict
+
     cal_prob, url_signals, safeguard_note = apply_domain_safeguard(
         target_for_ml,
         calibrated_prob=cal_prob,
@@ -637,7 +641,13 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         wrapper_host=wrapper_host,
     )
 
-    if cal_prob >= block_thr:
+    if is_private_ip:
+        cal_prob = 1.0
+        verdict = "BLOCK"
+        route_target = "SSRF Guard Block (prohibited internal/private/metadata target)"
+        schema_verdict = "MALICIOUS"
+        safeguard_note = "Blocked prohibited internal, loopback, private, or cloud-metadata destination (SSRF guard)."
+    elif cal_prob >= block_thr:
         verdict = "BLOCK"
         route_target = "Fast Path Immediate Block (cached to Redis, audit queued)"
         schema_verdict = "PHISHING" if cal_prob >= 0.90 else "MALICIOUS"
@@ -649,6 +659,18 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         verdict = "UNCERTAIN_SLOW_PATH"
         route_target = "Dispatch Kafka -> url.scan.requested -> analysis-workers -> sandbox -> vision"
         schema_verdict = "SUSPICIOUS"
+
+    unified = normalize_unified_verdict(
+        stage="FAST_PATH",
+        threat_risk_score=int(round(cal_prob * 100)),
+        calibrated_prob=cal_prob,
+        allow_threshold=allow_thr,
+        block_threshold=block_thr,
+        is_prohibited_internal=is_private_ip,
+        internal_reason=safeguard_note if is_private_ip else None,
+        brand_risk_tier=url_signals.brand_risk_tier,
+        trusted_root_https=url_signals.trusted_root_https,
+    )
 
     t2 = time.perf_counter()
     explainer = runtime["explainer"]
@@ -728,6 +750,15 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         "block_threshold": round(block_thr, 6),
         "uncertain_band_source": band_source,
         "verdict": verdict,
+        "unified_verdict": unified["unified_verdict"],
+        "verdict_reason": unified["verdict_reason"],
+        "threat_risk_score": unified["threat_risk_score"],
+        "evidence_confidence": unified["evidence_confidence"],
+        "verification_coverage": unified["verification_coverage"],
+        "confidence_explanation": unified["confidence_explanation"],
+        "checks_completed": unified["checks_completed"],
+        "checks_unavailable": unified["checks_unavailable"],
+        "is_prohibited_internal": is_private_ip,
         "route_target": route_target,
         "latency_ms": {
             "feature_extraction": round(t_feat_ms, 4),
@@ -784,7 +815,37 @@ def deep_scan(
     if not host:
         raise HTTPException(status_code=422, detail="Could not read a website address from that link.")
     t0 = time.perf_counter()
-    enrich = enrichment.build_enrichment(host, raw_url=probe)
+    if fast["is_prohibited_internal"]:
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        enrich = {
+            "dns": {"status": "blocked", "error_kind": "NON_PUBLIC_ADDRESS", "reason": "prohibited internal or loopback address", "addresses": [], "records": {}},
+            "tls": {"status": "skipped", "reason": "blocked internal target"},
+            "whois": {"status": "skipped", "reason": "blocked internal target"},
+            "redirects": {"status": "DETECTED", "hops": [], "hop_count": 0, "cross_domain": False, "redirect_to_private": False, "reason": "prohibited internal target"},
+            "threat_intel": {"providers": [], "providers_checked": [], "providers_unavailable": [], "confirmed_malicious": False, "findings": []},
+            "signals": [
+                {
+                    "id": "internal_target",
+                    "signal_id": "internal_target",
+                    "severity": "critical",
+                    "title": "Blocked prohibited internal/private destination",
+                    "detail": "Destination targets localhost, a private IP range, or cloud metadata (SSRF blocked before outbound probe).",
+                    "source": "ssrf_guard",
+                    "category": "url_structure",
+                    "verified": True,
+                }
+            ],
+            "collected_at": now_iso,
+            "checks": {
+                "dns": {"status": "DETECTED", "detail": "Blocked non-public/internal address", "timestamp": now_iso},
+                "tls": {"status": "NOT_CHECKED", "detail": "Skipped (SSRF guard blocked target)", "timestamp": now_iso},
+                "domain_registration": {"status": "NOT_CHECKED", "detail": "Skipped (SSRF guard blocked target)", "timestamp": now_iso},
+                "redirect_chain": {"status": "DETECTED", "detail": "SSRF guard blocked private destination", "timestamp": now_iso},
+                "threat_intelligence": {"status": "NOT_CHECKED", "detail": "Skipped (SSRF guard blocked target)", "timestamp": now_iso},
+            },
+        }
+    else:
+        enrich = enrichment.build_enrichment(host, raw_url=probe)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     ctx = aggregator.ScanContext(
@@ -803,10 +864,21 @@ def deep_scan(
     outcome = aggregator.decide(ctx)
     return {
         "host": host,
+        "normalized_url": fast["normalized_url"],
+        "redirect_unwrapped": fast["redirect_unwrapped"],
+        "wrapper_host": fast["wrapper_host"],
+        "is_prohibited_internal": fast["is_prohibited_internal"],
         "fast_path_score": fast["calibrated_prob"],
         "model_probability": outcome["model_probability"],
         "threat_risk_score": outcome["threat_risk_score"],
         "detection_confidence": outcome["detection_confidence"],
+        "evidence_confidence": outcome["evidence_confidence"],
+        "verification_coverage": outcome["verification_coverage"],
+        "confidence_explanation": outcome["confidence_explanation"],
+        "checks_completed": outcome["checks_completed"],
+        "checks_unavailable": outcome["checks_unavailable"],
+        "unified_verdict": outcome["unified_verdict"],
+        "verdict_reason": outcome["verdict_reason"],
         "classification": outcome["classification"],
         "risk_band": outcome["risk_band"],
         "model_version": fast.get("model_version", "1.0.0"),

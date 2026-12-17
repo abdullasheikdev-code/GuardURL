@@ -228,3 +228,110 @@ def test_worker_deduplicates_replayed_scan_requested() -> None:
     # Replay exact same url.scan.requested event after finalization
     w.handle("url.scan.requested", scan)
     assert len(enr_calls) == 1
+
+
+# ------------------------------------------- Audit Hardening: Unified Verdict, TI & SSRF Coverage
+def test_safe_to_visit_requires_all_checks_passed_never_intel_no_match_alone() -> None:
+    """Threat Intel returning NO_MATCH alone MUST NOT certify SAFE_TO_VISIT without DNS/TLS/RDAP/Redirect."""
+    event = make_scan_event(verdict="BENIGN", risk_score=0.04)
+
+    # Case 1: TI no match, but TLS/Redirects/RDAP not checked -> VERIFICATION_INCOMPLETE
+    partial_enr = {
+        "dns": {"status": "ok", "address_count": 1},
+        "tls": {"status": "skipped", "reason": "not checked"},
+        "whois": {"status": "unavailable"},
+        "redirects": {"status": "NOT_CHECKED", "hops": [], "cross_domain": False},
+        "threat_intel": {
+            "providers": [{"provider": "openphish", "status": "NO_MATCH"}],
+            "providers_checked": ["openphish"],
+            "providers_unavailable": ["virustotal (not_configured)"],
+            "confirmed_malicious": False,
+            "findings": [],
+        },
+        "signals": [],
+        "checks": {
+            "dns": {"status": "PASSED", "detail": "1 public IP"},
+            "tls": {"status": "NOT_CHECKED", "detail": "not checked"},
+            "domain_registration": {"status": "UNAVAILABLE", "detail": "unavailable"},
+            "redirect_chain": {"status": "NOT_CHECKED", "detail": "not checked"},
+            "threat_intelligence": {"status": "PASSED", "detail": "Checked: openphish"},
+        },
+    }
+    res_partial = aggregator.decide(_ctx(event, enrichment=partial_enr))
+    assert res_partial["unified_verdict"] == "VERIFICATION_INCOMPLETE"
+    assert res_partial["verification_coverage"] < 80
+    assert res_partial["checks_unavailable"]
+
+    # Case 2: All live verification probes executed cleanly with zero blocking indicators -> SAFE_TO_VISIT
+    full_enr = {
+        "dns": {"status": "ok", "address_count": 2},
+        "tls": {"status": "ok", "verified": True, "issuer": "DigiCert", "days_remaining": 180},
+        "whois": {"status": "ok", "created": "2010-05-01", "domain_age_days": 6000},
+        "redirects": {"status": "PASSED", "hops": [{"url": "https://example.org", "status": 200}], "hop_count": 0, "cross_domain": False},
+        "threat_intel": {
+            "providers": [{"provider": "openphish", "status": "NO_MATCH"}],
+            "providers_checked": ["openphish", "cert_transparency"],
+            "providers_unavailable": ["virustotal (not_configured)"],
+            "confirmed_malicious": False,
+            "findings": [],
+        },
+        "signals": [{"id": "tls_valid", "severity": "positive", "source": "tls_handshake"}],
+        "checks": {
+            "dns": {"status": "PASSED", "detail": "2 public IPs"},
+            "tls": {"status": "PASSED", "detail": "DigiCert"},
+            "domain_registration": {"status": "PASSED", "detail": "2010-05-01"},
+            "redirect_chain": {"status": "PASSED", "detail": "0 redirect hop(s)"},
+            "threat_intelligence": {"status": "PASSED", "detail": "Checked: openphish, cert_transparency"},
+        },
+    }
+    res_full = aggregator.decide(_ctx(event, enrichment=full_enr))
+    assert res_full["unified_verdict"] == "SAFE_TO_VISIT"
+    assert res_full["threat_risk_score"] < 20
+    assert res_full["evidence_confidence"] >= 70
+
+
+@pytest.mark.parametrize(
+    "ssrf_host",
+    ["127.1", "10.1", "fd00:ec2::254", "::ffff:127.0.0.1", "192.168.0.1", "metadata.goog"],
+)
+def test_ssrf_blocks_short_form_ipv6_ula_and_never_probes_internal_target(ssrf_host: str) -> None:
+    called: list[str] = []
+    enr = enrichment.build_enrichment(
+        ssrf_host,
+        raw_url=f"http://{ssrf_host}/latest/meta-data",
+        resolver=PUBLIC,
+        whois_client=lambda s, q: called.append("whois") or "",
+        tls_probe=lambda h, a: called.append("tls") or {},
+        redirect_requester=lambda u, ip, t: called.append("redir") or (200, {}),
+        threat_intel_providers=[],
+    )
+    assert called == []
+    assert enr["dns"]["status"] == "blocked"
+    out = aggregator.decide(_ctx(make_scan_event(risk_score=0.02), enrichment=enr))
+    assert out["unified_verdict"] == "BLOCKED"
+    assert out["verdict"] == "MALICIOUS"
+    assert out["threat_risk_score"] == 100
+
+
+def test_conflicting_ti_openphish_hit_overrides_valid_tls_and_clean_ct() -> None:
+    enr = enrichment.build_enrichment(
+        "phish-valid-tls.example",
+        raw_url="https://phish-valid-tls.example/login",
+        resolver=PUBLIC,
+        whois_client=lambda s, q: "refer: whois.fake.test\n" if s == "whois.iana.org" else "Creation Date: 2012-01-01T00:00:00Z\n",
+        tls_probe=lambda h, a: {"status": "ok", "verified": True, "issuer": "Let's Encrypt", "cert_age_days": 40, "days_remaining": 50, "protocol": "TLSv1.3"},
+        redirect_requester=lambda u, ip, t: (200, {}),
+        threat_intel_providers=[
+            threat_intel.OpenPhishLocalProvider(
+                transport=lambda m, u, h, b, t: (200, b"https://phish-valid-tls.example/login\n"),
+            ),
+            threat_intel.CertTransparencyProvider(
+                transport=lambda m, u, h, b, t: (200, json.dumps([{"id": 1}]).encode()),
+            ),
+        ],
+    )
+    assert enr["checks"]["threat_intelligence"]["status"] == "DETECTED"
+    out = aggregator.decide(_ctx(make_scan_event(risk_score=0.10), enrichment=enr))
+    assert out["unified_verdict"] == "BLOCKED"
+    assert out["threat_risk_score"] >= 85
+

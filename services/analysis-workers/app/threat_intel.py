@@ -448,18 +448,80 @@ class VirusTotalProvider:
 
 
 class OpenPhishLocalProvider:
-    name = "openphish"
+    """OpenPhish community phishing feed with automatic 6h live refresh + local snapshot fallback."""
 
-    def __init__(self, feed_path: Path | None = None) -> None:
+    name = "openphish"
+    FEED_URL = "https://openphish.com/feed.txt"
+    _FEED_LOCK = threading.Lock()
+    _CACHED_ENTRIES: tuple[float, frozenset[str]] | None = None
+
+    def __init__(
+        self,
+        feed_path: Path | None = None,
+        transport: HttpTransport = default_http_transport,
+    ) -> None:
         self._path = feed_path or (_ROOT_DIR / "ml" / "data" / "raw" / "openphish_feed.txt")
+        self._transport = transport
+
+    def _load_live_entries(self) -> frozenset[str] | None:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return None
+        now = time.monotonic()
+        with OpenPhishLocalProvider._FEED_LOCK:
+            cached = OpenPhishLocalProvider._CACHED_ENTRIES
+            if cached and (now - cached[0]) < 21_600.0:
+                return cached[1]
+        try:
+            code, raw = _call_with_retry(
+                self._transport,
+                "GET",
+                self.FEED_URL,
+                {"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "text/plain"},
+                None,
+                retries=0,
+            )
+            if code == 200 and raw:
+                parsed = frozenset(
+                    line.strip().rstrip("/").lower()
+                    for line in raw.decode("utf-8", errors="ignore").splitlines()
+                    if line.strip() and line.strip().startswith(("http://", "https://"))
+                )
+                if parsed:
+                    with OpenPhishLocalProvider._FEED_LOCK:
+                        OpenPhishLocalProvider._CACHED_ENTRIES = (time.monotonic(), parsed)
+                    return parsed
+        except (TimeoutError, OSError, urllib.error.URLError):
+            pass
+        return None
 
     def query(self, url: str) -> ProviderResult:
+        norm = url.strip().rstrip("/").lower()
+        live_entries = self._load_live_entries()
+        if live_entries is not None:
+            if norm in live_entries:
+                return ProviderResult(
+                    self.name,
+                    "CONFIRMED_MALICIOUS",
+                    92,
+                    "Exact match found in live OpenPhish community feed",
+                    _now_iso(),
+                    freshness_seconds=0,
+                    threat_type="phishing",
+                )
+            return ProviderResult(
+                self.name,
+                "NO_MATCH",
+                70,
+                f"Checked live OpenPhish community feed ({len(live_entries)} URLs) — no match",
+                _now_iso(),
+                freshness_seconds=0,
+            )
+
         if not self._path.exists():
             return ProviderResult(
-                self.name, "NOT_CONFIGURED", 0, "Local OpenPhish snapshot unavailable", _now_iso()
+                self.name, "UNAVAILABLE", 0, "OpenPhish feed unreachable and no local snapshot found", _now_iso()
             )
         age_sec = int(max(0.0, time.time() - self._path.stat().st_mtime))
-        norm = url.strip().rstrip("/").lower()
         try:
             entries = {
                 line.strip().rstrip("/").lower()
@@ -473,21 +535,84 @@ class OpenPhishLocalProvider:
             return ProviderResult(
                 self.name,
                 "CONFIRMED_MALICIOUS",
-                92,
-                "Exact match found in OpenPhish phishing feed",
+                90,
+                "Exact match found in local OpenPhish phishing snapshot",
                 _now_iso(),
                 freshness_seconds=age_sec,
                 threat_type="phishing",
             )
-        status: ProviderStatus = "STALE" if age_sec > 86_400 else "NO_MATCH"
+        status: ProviderStatus = "STALE" if age_sec > 7 * 86_400 else "NO_MATCH"
         return ProviderResult(
             self.name,
             status,
             55,
-            "Not present in OpenPhish snapshot",
+            "Not present in local OpenPhish snapshot",
             _now_iso(),
             freshness_seconds=age_sec,
         )
+
+
+class CertTransparencyProvider:
+    """Public Certificate Transparency lookup (crt.sh) verifying issued SSL certificate history."""
+
+    name = "cert_transparency"
+
+    def __init__(self, transport: HttpTransport = default_http_transport) -> None:
+        self._transport = transport
+
+    def query(self, url: str) -> ProviderResult:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_CT", "true").strip().lower() == "false":
+            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "Certificate Transparency lookup disabled", _now_iso())
+        host = (urllib.parse.urlsplit(url if "://" in url else f"https://{url}").hostname or "").lower().strip(".")
+        if not host or "." not in host:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid hostname for CT lookup", _now_iso())
+
+        cache_key = f"{self.name}:{host}"
+        cached = _INTEL_CACHE.get(cache_key)
+        if cached and cached.status != "STALE":
+            return cached
+        try:
+            code, raw = _call_with_retry(
+                self._transport,
+                "GET",
+                f"https://crt.sh/?q={urllib.parse.quote(host)}&output=json",
+                {"User-Agent": "GuardURL-CT/1.0", "Accept": "application/json"},
+                None,
+                retries=0,
+            )
+        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"crt.sh error: {exc.__class__.__name__}", _now_iso())
+
+        if code == 429:
+            return ProviderResult(self.name, "RATE_LIMITED", 0, "crt.sh rate limited", _now_iso())
+        if code != 200:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"crt.sh HTTP {code}", _now_iso())
+
+        try:
+            rows = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid JSON from crt.sh", _now_iso())
+
+        if isinstance(rows, list) and rows:
+            res = ProviderResult(
+                self.name,
+                "NO_MATCH",
+                72,
+                f"Observed {len(rows)} Certificate Transparency log entry/entries for {host}",
+                _now_iso(),
+                metadata={"cert_entries": len(rows)},
+            )
+        else:
+            res = ProviderResult(
+                self.name,
+                "NO_MATCH",
+                55,
+                f"No Certificate Transparency entries indexed for {host}",
+                _now_iso(),
+                metadata={"cert_entries": 0},
+            )
+        _INTEL_CACHE.put(cache_key, res)
+        return res
 
 
 def query_threat_intelligence(
@@ -498,6 +623,7 @@ def query_threat_intelligence(
     """Query all configured threat-intel providers and return normalized findings & availability."""
     active_providers = providers or [
         OpenPhishLocalProvider(),
+        CertTransparencyProvider(),
         UrlhausProvider(),
         PhishTankProvider(),
         GoogleSafeBrowsingProvider(),

@@ -1,5 +1,11 @@
 export type Verdict = "ALLOW" | "UNCERTAIN_SLOW_PATH" | "BLOCK";
 
+export type UnifiedVerdict =
+  | "BLOCKED"
+  | "SUSPICIOUS"
+  | "VERIFICATION_INCOMPLETE"
+  | "SAFE_TO_VISIT";
+
 export interface ShapContribution {
   feature: string;
   value: number;
@@ -411,9 +417,18 @@ export interface FastPathScanResponse {
   safeguard_note?: string | null;
   verdict: Verdict;
   global_verdict: Verdict;
-  policy_override: "TENANT_ALLOWLIST" | "TENANT_BLOCKLIST" | null;
+  unified_verdict?: UnifiedVerdict;
+  verdict_reason?: string;
+  threat_risk_score?: number;
+  evidence_confidence?: number;
+  verification_coverage?: number;
+  confidence_explanation?: string;
+  checks_completed?: string[];
+  checks_unavailable?: string[];
+  is_prohibited_internal?: boolean;
+  policy_override: "TENANT_ALLOWLIST" | "TENANT_BLOCKLIST" | "SSRF_BLOCK" | null;
   policy_match: string | null;
-  cache_tier: "BLOOM_HIT" | "REDIS_HIT" | "ONNX_COMPUTE";
+  cache_tier: "BLOOM_HIT" | "REDIS_HIT" | "ONNX_COMPUTE" | "SSRF_GUARD";
   redis_available: boolean;
   bloom_hit: boolean;
   raw_onnx_prob: number;

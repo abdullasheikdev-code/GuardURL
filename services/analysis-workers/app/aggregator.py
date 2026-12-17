@@ -16,11 +16,19 @@ Key invariants:
 from __future__ import annotations
 
 import os
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+
+_ML_FEATURES_ROOT = Path(__file__).resolve().parents[3] / "ml" / "features"
+if _ML_FEATURES_ROOT.exists() and str(_ML_FEATURES_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ML_FEATURES_ROOT))
+
+from guardurl_features.risk_engine import normalize_unified_verdict  # noqa: E402
 
 RULE_VERSION = "aggregator-rules-2.0"
 SCHEMA_VERSION = "1.0.0"
@@ -387,6 +395,12 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
     total_delta = sum(a["delta"] for a in adjustments)
     score = min(1.0, max(0.0, base_prob + total_delta))
 
+    # Confirmed prohibited internal destination -> immediate SSRF block
+    internal_target = any(f["signal_id"] in {"internal_target", "redirect_to_untrusted"} for f in findings)
+    if internal_target:
+        score = 1.0
+        why_parts.append("Blocked prohibited internal/private target or SSRF redirect (100/100).")
+
     # Confirmed threat intelligence overrides benign guesses cleanly
     if confirmed_malicious_intel and score < 0.85:
         score = 0.85
@@ -396,6 +410,43 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
     risk_band = classify_risk_band(threat_risk_score, bands)
     detection_confidence = _compute_detection_confidence(ctx, findings)
 
+    enr_dict = ctx.enrichment if isinstance(ctx.enrichment, dict) else {}
+    raw_checks = enr_dict.get("checks") if isinstance(enr_dict.get("checks"), dict) else None
+    if raw_checks is None and enr_dict:
+        # Derive check status strictly from explicit probe statuses (never infer unexecuted passes)
+        dns_s = str((enr_dict.get("dns") or {}).get("status", "skipped")).lower()
+        tls_d = enr_dict.get("tls") or {}
+        tls_s = str(tls_d.get("status", "skipped")).lower()
+        who_s = str((enr_dict.get("whois") or {}).get("status", "skipped")).lower()
+        red_s = str((enr_dict.get("redirects") or {}).get("status", "NOT_CHECKED")).upper()
+        ti_d = intel_block if isinstance(intel_block, dict) else {}
+        ti_checked = bool(ti_d.get("providers_checked"))
+        raw_checks = {
+            "dns": {"status": "BLOCKED" if dns_s == "blocked" else ("PASSED" if dns_s == "ok" else ("FAILED" if dns_s == "failed" else "NOT_CHECKED"))},
+            "tls": {"status": "PASSED" if tls_s == "ok" and tls_d.get("verified", True) else ("DETECTED" if tls_s == "ok" else ("FAILED" if tls_s == "failed" else "NOT_CHECKED"))},
+            "domain_registration": {"status": "PASSED" if who_s == "ok" else ("UNAVAILABLE" if who_s == "unavailable" else "NOT_CHECKED")},
+            "redirect_chain": {"status": red_s},
+            "threat_intelligence": {"status": "DETECTED" if ti_d.get("confirmed_malicious") else ("PASSED" if ti_checked else "UNAVAILABLE")},
+        }
+
+    unified = normalize_unified_verdict(
+        stage="DEEP_ANALYSIS",
+        threat_risk_score=threat_risk_score,
+        calibrated_prob=round(base_prob, 6) if ctx.model_calibrated else None,
+        is_prohibited_internal=internal_target,
+        confirmed_malicious_intel=confirmed_malicious_intel,
+        matched_brand=brand,
+        findings=findings,
+        checks=raw_checks,
+        threat_intel=intel_block if isinstance(intel_block, dict) else None,
+    )
+    threat_risk_score = unified["threat_risk_score"]
+    score = round(threat_risk_score / 100.0, 6)
+    risk_band = classify_risk_band(threat_risk_score, bands)
+    if unified["checks_completed"]:
+        # Combine evidence reliability and live check coverage smoothly
+        detection_confidence = max(detection_confidence, unified["evidence_confidence"])
+
     evidence_seen = bool(ctx.enrichment) or bool(ctx.sandbox) or bool(ctx.vision) or bool(intel_block)
     probes = [
         (ctx.enrichment or {}).get(name, {}).get("status") for name in ("dns", "tls", "whois")
@@ -404,11 +455,14 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
 
     insufficient = (
         not evidence_seen
-        or (all_probes_failed and 0.30 <= base_prob <= 0.70 and not brand and not confirmed_malicious_intel)
+        or (all_probes_failed and 0.30 <= base_prob <= 0.70 and not brand and not confirmed_malicious_intel and not internal_target)
         or (detection_confidence < 25 and not confirmed_malicious_intel and brand is None and threat_risk_score < 80)
     )
 
-    if insufficient:
+    if internal_target:
+        verdict = "MALICIOUS"
+        classification = "CRITICAL_RISK"
+    elif insufficient:
         verdict = "UNKNOWN"
         classification = "INSUFFICIENT_EVIDENCE"
     elif brand and score >= PHISHING_THRESHOLD:
@@ -420,9 +474,12 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
     elif score >= PHISHING_THRESHOLD:
         verdict = "PHISHING"
         classification = risk_band
-    elif score >= SUSPICIOUS_THRESHOLD:
+    elif score >= SUSPICIOUS_THRESHOLD or unified["unified_verdict"] == "SUSPICIOUS":
         verdict = "SUSPICIOUS"
         classification = risk_band
+    elif unified["unified_verdict"] == "VERIFICATION_INCOMPLETE" and all_probes_failed:
+        verdict = "UNKNOWN"
+        classification = "INSUFFICIENT_EVIDENCE"
     else:
         verdict = "BENIGN"
         classification = risk_band
@@ -439,11 +496,18 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
 
     return {
         "verdict": verdict,
+        "unified_verdict": unified["unified_verdict"],
+        "verdict_reason": unified["verdict_reason"],
         "classification": classification,
         "risk_score": round(score, 6),
         "threat_risk_score": threat_risk_score,
         "model_probability": round(base_prob, 6) if ctx.model_calibrated else None,
         "detection_confidence": detection_confidence,
+        "evidence_confidence": unified["evidence_confidence"],
+        "verification_coverage": unified["verification_coverage"],
+        "confidence_explanation": unified["confidence_explanation"],
+        "checks_completed": unified["checks_completed"],
+        "checks_unavailable": unified["checks_unavailable"],
         "risk_band": risk_band,
         "matched_brand": brand,
         "findings": findings,
@@ -452,9 +516,14 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
             "rule_version": RULE_VERSION,
             "fast_path_verdict": ctx.fast_verdict,
             "fast_path_score": round(base_prob, 6),
+            "unified_verdict": unified["unified_verdict"],
+            "verdict_reason": unified["verdict_reason"],
             "threat_risk_score": threat_risk_score,
             "model_probability": round(base_prob, 6) if ctx.model_calibrated else None,
             "detection_confidence": detection_confidence,
+            "evidence_confidence": unified["evidence_confidence"],
+            "verification_coverage": unified["verification_coverage"],
+            "confidence_explanation": unified["confidence_explanation"],
             "classification": classification,
             "risk_band": risk_band,
             "adjustments": adjustments,

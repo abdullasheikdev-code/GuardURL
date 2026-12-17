@@ -19,7 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { ThreatCinemaStudio } from "@/components/ThreatCinemaStudio";
-import { DeepAnalysisPanel } from "@/components/DeepAnalysisPanel";
+import { DeepAnalysisPanel, type DeepScanResponse } from "@/components/DeepAnalysisPanel";
 import type {
   AuthSessionResponse,
   FastPathScanResponse,
@@ -28,6 +28,7 @@ import type {
   OverviewPayload,
   ScanResponsePayload,
   TenantPolicyListResponse,
+  UnifiedVerdict,
   Verdict,
 } from "@/types/workbench";
 
@@ -127,35 +128,33 @@ function formatRelativeTime(epochSec: number): string {
   return `${String(Math.floor(mins / 60))}h ago`;
 }
 
-function verdictSummary(verdict: Verdict, result: FastPathScanResponse | null) {
-  if (verdict === "ALLOW") {
-    const isVerified = Boolean(result?.trusted_root_domain || result?.policy_override === "TENANT_ALLOWLIST");
-    return {
-      badge: isVerified ? "SAFE TO VISIT" : "LOW FAST-PATH RISK",
-      actionTaken: isVerified ? "Verified Platform" : "No Known Threats Found",
-      subtitle:
-        result?.policy_override === "TENANT_ALLOWLIST"
-          ? "Allowed automatically because your organization explicitly trusts this destination domain."
-          : isVerified
-            ? "No known threats identified across verified platform reputation and fast lexical checks."
-            : "No known threats were identified by fast lexical checks. Destination is unverified — run Deep Analysis before signing in.",
-      cardClass: "border-emerald-200 bg-gradient-to-br from-emerald-50/90 via-white to-white",
-      badgeClass: isVerified ? "bg-emerald-700 text-white" : "bg-teal-700 text-white",
-      accentStroke: "#059669",
-      severityLabel: "Low Risk",
-      Icon: ShieldCheck,
-    };
-  }
-  if (verdict === "BLOCK") {
+function verdictSummary(
+  verdict: Verdict,
+  result: FastPathScanResponse | null,
+  deepResult: DeepScanResponse | null,
+  deepRunning: boolean,
+) {
+  const unified: UnifiedVerdict =
+    deepResult?.unified_verdict ??
+    result?.unified_verdict ??
+    (verdict === "BLOCK"
+      ? "BLOCKED"
+      : verdict === "UNCERTAIN_SLOW_PATH"
+        ? "SUSPICIOUS"
+        : "VERIFICATION_INCOMPLETE");
+
+  if (unified === "BLOCKED") {
     return {
       badge: "PROTECTED · THREAT BLOCKED",
-      actionTaken: "Blocked Before Loading",
+      actionTaken: result?.is_prohibited_internal ? "SSRF Guard Blocked" : "Blocked Before Loading",
       subtitle:
-        result?.policy_override === "TENANT_BLOCKLIST"
+        deepResult?.verdict_reason ??
+        result?.verdict_reason ??
+        (result?.policy_override === "TENANT_BLOCKLIST"
           ? "Blocked automatically under your organization blocklist policy before connecting."
           : result?.bloom_hit
             ? "Matched known confirmed phishing & malicious link intelligence. Your browser never visited this site."
-            : "Detected strong phishing or impersonation indicators — blocked safely before your team could visit.",
+            : "Detected strong phishing, impersonation, or prohibited internal network indicators — blocked safely."),
       cardClass: "border-rose-200 bg-gradient-to-br from-rose-50/90 via-white to-white",
       badgeClass: "bg-rose-600 text-white",
       accentStroke: "#e11d48",
@@ -163,15 +162,50 @@ function verdictSummary(verdict: Verdict, result: FastPathScanResponse | null) {
       Icon: ShieldAlert,
     };
   }
+
+  if (unified === "SAFE_TO_VISIT") {
+    return {
+      badge: "SAFE TO VISIT · VERIFIED",
+      actionTaken: deepResult ? "Live Checks Passed" : "Workspace Allowlisted",
+      subtitle:
+        deepResult?.verdict_reason ??
+        result?.verdict_reason ??
+        "All required live DNS, TLS certificate, domain registration, redirect, and active threat-intel checks passed with low risk.",
+      cardClass: "border-emerald-200 bg-gradient-to-br from-emerald-50/90 via-white to-white",
+      badgeClass: "bg-emerald-700 text-white",
+      accentStroke: "#059669",
+      severityLabel: "Low Risk",
+      Icon: ShieldCheck,
+    };
+  }
+
+  if (unified === "SUSPICIOUS") {
+    return {
+      badge: "SUSPICIOUS · REVIEW ADVISED",
+      actionTaken: "Flagged for Review",
+      subtitle:
+        deepResult?.verdict_reason ??
+        result?.verdict_reason ??
+        "Mixed or unverified destination signals detected. Treat login prompts cautiously until verified by your security team.",
+      cardClass: "border-amber-200 bg-gradient-to-br from-amber-50/90 via-white to-white",
+      badgeClass: "bg-amber-500 text-slate-950",
+      accentStroke: "#d97706",
+      severityLabel: "Elevated Risk",
+      Icon: AlertTriangle,
+    };
+  }
+
   return {
-    badge: "SUSPICIOUS · REVIEW ADVISED",
-    actionTaken: "Flagged for Review",
+    badge: deepRunning ? "VERIFYING · DEEP CHECKS RUNNING" : "UNKNOWN · VERIFICATION INCOMPLETE",
+    actionTaken: deepRunning ? "Running Live Checks" : "Incomplete Verification",
     subtitle:
-      "Mixed destination signals detected. Treat login prompts cautiously until verified by your security team.",
-    cardClass: "border-amber-200 bg-gradient-to-br from-amber-50/90 via-white to-white",
-    badgeClass: "bg-amber-500 text-slate-950",
-    accentStroke: "#d97706",
-    severityLabel: "Elevated Risk",
+      deepResult?.verdict_reason ??
+      result?.verdict_reason ??
+      "Required live DNS, TLS certificate, domain registration, redirect, or threat-intel verification is incomplete. Missing checks are never treated as proof of safety.",
+    cardClass: "border-slate-300 bg-gradient-to-br from-slate-50 via-white to-white",
+    badgeClass: "bg-slate-700 text-white",
+    accentStroke: "#475569",
+    severityLabel: "Unverified",
     Icon: AlertTriangle,
   };
 }
@@ -183,10 +217,19 @@ function buildEvidenceDrivers(
   const f = scan.lexical_features ?? {};
   const evidence: Array<{ title: string; detail: string; severity: "high" | "moderate" | "safe" }> = [];
 
+  if (scan.is_prohibited_internal) {
+    evidence.push({
+      title: "Prohibited Internal / Private Address Blocked (SSRF Guard)",
+      detail: `Destination ${scan.normalized_host} points to localhost, a private/loopback IP range, or cloud metadata and cannot be probed.`,
+      severity: "high",
+    });
+    return evidence;
+  }
+
   if (scan.verdict === "ALLOW" && scan.trusted_root_domain) {
     evidence.push({
-      title: "Verified Trusted Root Domain",
-      detail: `Confirmed HTTPS destination on verified platform (${scan.normalized_host}). Search queries and internal paths are safeguarded against false alerts.`,
+      title: "Trusted Platform Domain (Lexical Screening)",
+      detail: `Matched reputable HTTPS platform (${scan.normalized_host}). Live TLS, RDAP, redirect, and feed verification confirms operational safety.`,
       severity: "safe",
     });
     if (scan.redirect_unwrapped && scan.wrapper_host) {
@@ -390,6 +433,8 @@ export function UrlScannerView({
   const [errorStatus, setErrorStatus] = useState<{ code: number; detail: string } | null>(null);
 
   const [fastResult, setFastResult] = useState<FastPathScanResponse | null>(null);
+  const [deepResult, setDeepResult] = useState<DeepScanResponse | null>(null);
+  const [deepRunning, setDeepRunning] = useState<boolean>(false);
   const [shapInspect, setShapInspect] = useState<ScanResponsePayload | null>(null);
   const [telemetry, setTelemetry] = useState<FastPathTelemetryPayload | null>(null);
   const [policies, setPolicies] = useState<TenantPolicyListResponse | null>(null);
@@ -437,6 +482,7 @@ export function UrlScannerView({
         ? rawTrimmed
         : `https://${rawTrimmed.replace(/^\/+/, "")}`;
       setLoading(true);
+      setDeepResult(null);
       setErrorStatus(null);
       setFeedbackMsg(null);
       try {
@@ -632,9 +678,11 @@ export function UrlScannerView({
   };
 
   const activeVerdict: Verdict = fastResult?.verdict ?? "UNCERTAIN_SLOW_PATH";
-  const vInfo = verdictSummary(activeVerdict, fastResult);
+  const vInfo = verdictSummary(activeVerdict, fastResult, deepResult, deepRunning);
   const VerdictIcon = vInfo.Icon;
-  const riskScore100 = fastResult ? Math.round(fastResult.calibrated_prob * 100) : 0;
+  const riskScore100 = deepResult?.threat_risk_score ?? (fastResult ? (fastResult.threat_risk_score ?? Math.round(fastResult.calibrated_prob * 100)) : 0);
+  const evidenceConfidence100 = deepResult?.evidence_confidence ?? deepResult?.detection_confidence ?? fastResult?.evidence_confidence ?? null;
+  const verificationCoverage100 = deepResult?.verification_coverage ?? fastResult?.verification_coverage ?? null;
   const evidenceDrivers = fastResult ? buildEvidenceDrivers(fastResult, shapInspect) : [];
   const fMap = fastResult?.lexical_features ?? {};
 
@@ -946,6 +994,18 @@ export function UrlScannerView({
                     {Number(fMap.is_punycode ?? 0) > 0 ? "Lookalike Punycode" : "Standard ASCII"}
                   </div>
                 </div>
+                <div className="min-w-0 rounded-xl border border-slate-200/80 bg-white p-2.5">
+                  <div className="text-[10px] font-semibold text-slate-400">Evidence Confidence</div>
+                  <div className="mt-0.5 break-words font-bold text-[#062116]">
+                    {evidenceConfidence100 !== null ? `${String(evidenceConfidence100)}%` : "N/A"}
+                  </div>
+                </div>
+                <div className="min-w-0 rounded-xl border border-slate-200/80 bg-white p-2.5">
+                  <div className="text-[10px] font-semibold text-slate-400">Check Coverage</div>
+                  <div className="mt-0.5 break-words font-bold text-[#062116]">
+                    {verificationCoverage100 !== null ? `${String(verificationCoverage100)}%` : "N/A"}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -958,6 +1018,9 @@ export function UrlScannerView({
           url={fastResult.normalized_url}
           quickScore={fastResult.calibrated_prob}
           accessToken={session?.access_token}
+          autoRun={Boolean(session?.access_token && session.principal.role !== "VIEWER")}
+          onStatusChange={setDeepRunning}
+          onAnalysisComplete={setDeepResult}
         />
       )}
 

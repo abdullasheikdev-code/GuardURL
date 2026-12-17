@@ -13,7 +13,7 @@ from redis.exceptions import RedisError, ResponseError
 from .model import FastVerdict, KafkaVerdict
 
 PolicyAction = Literal["ALLOW", "BLOCK"]
-CacheTier = Literal["BLOOM_HIT", "REDIS_HIT", "ONNX_COMPUTE"]
+CacheTier = Literal["BLOOM_HIT", "REDIS_HIT", "ONNX_COMPUTE", "SSRF_GUARD"]
 
 
 @dataclass(frozen=True, slots=True)

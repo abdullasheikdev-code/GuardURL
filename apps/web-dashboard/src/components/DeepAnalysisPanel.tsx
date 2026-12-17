@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   CalendarClock,
@@ -13,6 +13,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
+import type { UnifiedVerdict } from "@/types/workbench";
 
 interface Signal {
   id: string;
@@ -33,18 +34,30 @@ interface CheckEntry {
   timestamp: string;
 }
 
-interface DeepScanResponse {
+export interface DeepScanResponse {
   host: string;
+  normalized_url?: string | null;
+  redirect_unwrapped?: boolean;
+  wrapper_host?: string | null;
+  is_prohibited_internal?: boolean;
   fast_path_score: number;
   model_probability?: number | null;
   threat_risk_score?: number;
   detection_confidence?: number;
+  evidence_confidence?: number;
+  verification_coverage?: number;
+  confidence_explanation?: string;
+  checks_completed?: string[];
+  checks_unavailable?: string[];
+  unified_verdict?: UnifiedVerdict;
+  verdict_reason?: string;
   classification?: string;
   risk_band?: string;
   model_version?: string;
   evaluated_at?: string;
   checks?: Record<string, CheckEntry>;
   threat_intel?: {
+    providers?: Array<{ provider: string; status: string; evidence: string }>;
     providers_checked?: string[];
     providers_unavailable?: string[];
     confirmed_malicious?: boolean;
@@ -66,6 +79,7 @@ interface DeepScanResponse {
       cert_age_days?: number;
       verify_error?: string;
       protocol?: string;
+      reason?: string;
     };
     whois: {
       status: string;
@@ -73,6 +87,14 @@ interface DeepScanResponse {
       created?: string;
       domain_age_days?: number;
       privacy_protected?: boolean;
+      reason?: string;
+    };
+    redirects?: {
+      status: string;
+      hop_count?: number;
+      cross_domain?: boolean;
+      redirect_to_private?: boolean;
+      reason?: string;
     };
     signals: Signal[];
   };
@@ -83,40 +105,28 @@ interface DeepScanResponse {
   analysis_ms: number;
 }
 
-const VERDICT_COPY: Record<
-  DeepScanResponse["final_verdict"],
-  { title: string; blurb: string; tone: string; Icon: typeof ShieldCheck }
+const UNIFIED_COPY: Record<
+  UnifiedVerdict,
+  { title: string; tone: string; Icon: typeof ShieldCheck }
 > = {
-  BENIGN: {
-    title: "No known threats identified",
-    blurb:
-      "No known threats were identified by the checks completed. This does not guarantee the destination is safe.",
-    tone: "border-emerald-200 bg-emerald-50 text-emerald-900",
+  SAFE_TO_VISIT: {
+    title: "SAFE TO VISIT · ALL CHECKS PASSED",
+    tone: "border-emerald-200 bg-emerald-50 text-emerald-950",
     Icon: ShieldCheck,
   },
   SUSPICIOUS: {
-    title: "Suspicious indicators detected",
-    blurb:
-      "Suspicious structure or unverified infrastructure was detected. Avoid entering credentials or payment details.",
-    tone: "border-amber-200 bg-amber-50 text-amber-900",
+    title: "SUSPICIOUS · REVIEW ADVISED",
+    tone: "border-amber-200 bg-amber-50 text-amber-950",
     Icon: AlertTriangle,
   },
-  PHISHING: {
-    title: "Threat indicators detected (Phishing)",
-    blurb: "Threat indicators detected. Avoid visiting this destination.",
-    tone: "border-rose-200 bg-rose-50 text-rose-900",
-    Icon: ShieldAlert,
-  },
-  MALICIOUS: {
-    title: "Threat indicators detected (Malicious)",
-    blurb: "Threat indicators detected. Avoid visiting this destination.",
+  BLOCKED: {
+    title: "PROTECTED · THREAT BLOCKED",
     tone: "border-rose-300 bg-rose-100 text-rose-950",
     Icon: ShieldAlert,
   },
-  UNKNOWN: {
-    title: "Insufficient evidence",
-    blurb: "Unable to establish a reliable security verdict. Some checks could not be completed.",
-    tone: "border-slate-200 bg-slate-50 text-slate-800",
+  VERIFICATION_INCOMPLETE: {
+    title: "UNKNOWN · VERIFICATION INCOMPLETE",
+    tone: "border-slate-300 bg-slate-100 text-slate-900",
     Icon: Info,
   },
 };
@@ -135,7 +145,7 @@ const CHECK_BADGE: Record<CheckEntry["status"], string> = {
   WARNING: "bg-amber-100 text-amber-900",
   DETECTED: "bg-rose-100 text-rose-800",
   FAILED: "bg-rose-50 text-rose-700",
-  UNAVAILABLE: "bg-slate-100 text-slate-600",
+  UNAVAILABLE: "bg-slate-200 text-slate-700",
   NOT_CHECKED: "bg-slate-100 text-slate-500",
 };
 
@@ -146,21 +156,41 @@ function ageText(days?: number): string {
   return `${String(Math.floor(days / 365))} years old`;
 }
 
+function resolveUnifiedFromLegacy(data: DeepScanResponse): UnifiedVerdict {
+  if (data.unified_verdict) {
+    return data.unified_verdict;
+  }
+  if (data.final_verdict === "PHISHING" || data.final_verdict === "MALICIOUS") {
+    return "BLOCKED";
+  }
+  if (data.final_verdict === "SUSPICIOUS") {
+    return "SUSPICIOUS";
+  }
+  return "VERIFICATION_INCOMPLETE";
+}
+
 export function DeepAnalysisPanel({
   url,
   quickScore,
   accessToken,
+  autoRun = false,
+  onStatusChange,
+  onAnalysisComplete,
 }: {
   url: string;
   quickScore: number;
   accessToken?: string | null;
+  autoRun?: boolean;
+  onStatusChange?: (running: boolean) => void;
+  onAnalysisComplete?: (result: DeepScanResponse) => void;
 }) {
   const [state, setState] = useState<"idle" | "running" | "done" | "error">("idle");
   const [data, setData] = useState<DeepScanResponse | null>(null);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
 
-  const run = async () => {
+  const run = useCallback(async () => {
     setState("running");
+    onStatusChange?.(true);
     setErrorDetail(null);
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -184,21 +214,33 @@ export function DeepAnalysisPanel({
         setState("error");
         return;
       }
-      setData((await res.json()) as DeepScanResponse);
+      const payload = (await res.json()) as DeepScanResponse;
+      setData(payload);
       setState("done");
+      onAnalysisComplete?.(payload);
     } catch {
       setErrorDetail(
         "Could not run the live lookup right now — verify your connection or session and try again.",
       );
       setState("error");
+    } finally {
+      onStatusChange?.(false);
     }
-  };
+  }, [accessToken, onAnalysisComplete, onStatusChange, url]);
 
-  const copy = data ? VERDICT_COPY[data.final_verdict] : null;
+  useEffect(() => {
+    if (autoRun && accessToken && state === "idle") {
+      void run();
+    }
+  }, [autoRun, accessToken, run, state]);
+
+  const unified = data ? resolveUnifiedFromLegacy(data) : null;
+  const copy = unified ? UNIFIED_COPY[unified] : null;
   const tls = data?.enrichment.tls;
   const who = data?.enrichment.whois;
   const threatScore100 = data ? (data.threat_risk_score ?? Math.round(data.final_risk_score * 100)) : 0;
-  const confidence100 = data?.detection_confidence ?? null;
+  const confidence100 = data ? (data.evidence_confidence ?? data.detection_confidence ?? null) : null;
+  const coverage100 = data?.verification_coverage ?? null;
   const checksList = data?.checks ? Object.entries(data.checks) : [];
   const checkedSources = data?.threat_intel?.providers_checked ?? [];
   const unavailableSources = data?.threat_intel?.providers_unavailable ?? [];
@@ -211,10 +253,10 @@ export function DeepAnalysisPanel({
             <Microscope className="h-5 w-5" />
           </span>
           <div>
-            <h3 className="text-lg font-extrabold text-[#062116]">Deep Analysis</h3>
+            <h3 className="text-lg font-extrabold text-[#062116]">Live Deep Verification</h3>
             <p className="mt-0.5 max-w-xl text-sm text-slate-600">
-              Inspects live DNS, TLS certificate chain, RDAP/WHOIS registration, and configured
-              threat-intelligence feeds without opening the destination in your browser.
+              Executes live SSRF-pinned DNS, TLS certificate chain validation, RDAP registry lookup,
+              hop-by-hop redirect inspection, and active threat-intelligence feeds without loading the target page.
             </p>
           </div>
         </div>
@@ -226,12 +268,12 @@ export function DeepAnalysisPanel({
         >
           {state === "running" ? (
             <>
-              <Loader2 className="h-4 w-4 animate-spin" /> Analysing…
+              <Loader2 className="h-4 w-4 animate-spin" /> Verifying live checks…
             </>
           ) : state === "done" ? (
-            "Run again"
+            "Re-run Deep Verification"
           ) : (
-            "Run Deep Analysis"
+            "Run Deep Verification"
           )}
         </button>
       </div>
@@ -256,9 +298,11 @@ export function DeepAnalysisPanel({
                   </span>
                 )}
               </div>
-              <div className="mt-0.5 text-sm opacity-90">{copy.blurb}</div>
+              <div className="mt-0.5 text-sm opacity-90">
+                {data.verdict_reason ?? data.score_diff?.why_changed}
+              </div>
             </div>
-            <div className="grid shrink-0 grid-cols-3 gap-3 text-center text-xs font-semibold sm:text-right">
+            <div className="grid shrink-0 grid-cols-2 gap-3 text-center text-xs font-semibold sm:grid-cols-4 sm:text-right">
               <div>
                 <div className="text-[10px] uppercase opacity-75">Quick Score</div>
                 <span className="text-base font-extrabold">{Math.round(quickScore * 100)}</span>
@@ -275,22 +319,35 @@ export function DeepAnalysisPanel({
                   {confidence100 !== null ? `${String(confidence100)}%` : "N/A"}
                 </span>
               </div>
+              <div>
+                <div className="text-[10px] uppercase opacity-75">Coverage</div>
+                <span className="text-base font-extrabold">
+                  {coverage100 !== null ? `${String(coverage100)}%` : "N/A"}
+                </span>
+              </div>
             </div>
           </div>
 
-          {/* Transparent Score Change Provenance */}
-          {data.score_diff && (
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs text-slate-700">
-              <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#062116]">
-                <span>
-                  Score Progression: {data.score_diff.initial_score}/100 {"->"} {data.score_diff.final_score}/100 (
-                  {data.score_diff.delta >= 0 ? `+${String(data.score_diff.delta)}` : String(data.score_diff.delta)})
-                </span>
-                <span className="font-mono text-[11px] font-normal text-slate-500">
-                  Model p={data.model_probability !== null && data.model_probability !== undefined ? data.model_probability.toFixed(4) : "uncalibrated"} · v{data.model_version ?? "1.0.0"}
-                </span>
-              </div>
-              <p className="mt-1 text-slate-600">{data.score_diff.why_changed}</p>
+          {(data.score_diff || data.confidence_explanation) && (
+            <div className="space-y-1.5 rounded-2xl border border-slate-200 bg-slate-50/80 p-3.5 text-xs text-slate-700">
+              {data.score_diff && (
+                <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#062116]">
+                  <span>
+                    Score Progression: {data.score_diff.initial_score}/100 {"->"} {data.score_diff.final_score}/100 (
+                    {data.score_diff.delta >= 0 ? `+${String(data.score_diff.delta)}` : String(data.score_diff.delta)})
+                  </span>
+                  <span className="font-mono text-[11px] font-normal text-slate-500">
+                    Model p={data.model_probability !== null && data.model_probability !== undefined ? data.model_probability.toFixed(4) : "uncalibrated"} · v{data.model_version ?? "1.0.0"}
+                  </span>
+                </div>
+              )}
+              {data.score_diff && <p className="text-slate-600">{data.score_diff.why_changed}</p>}
+              {data.confidence_explanation && (
+                <p className="text-slate-600">
+                  <span className="font-semibold text-slate-800">Coverage &amp; Confidence: </span>
+                  {data.confidence_explanation}
+                </p>
+              )}
             </div>
           )}
 
@@ -302,7 +359,7 @@ export function DeepAnalysisPanel({
               </div>
               <div className="font-extrabold text-[#062116]">{ageText(who.domain_age_days)}</div>
               <div className="mt-0.5 break-words text-xs text-slate-500">
-                {who.created ? `Registered ${who.created}` : "Registration date not published"}
+                {who.created ? `Registered ${who.created}` : (who.reason ?? "Registration date not published")}
                 {who.registrar ? ` · ${who.registrar}` : ""}
                 {who.privacy_protected ? " · Privacy-redacted" : ""}
               </div>
@@ -313,15 +370,17 @@ export function DeepAnalysisPanel({
                 TLS certificate
               </div>
               <div className="font-extrabold text-[#062116]">
-                {tls.status !== "ok"
-                  ? "Unavailable / Failed"
-                  : tls.verified
-                    ? "Valid & Trusted"
-                    : "Untrusted / Invalid"}
+                {tls.status === "skipped"
+                  ? "Not Checked"
+                  : tls.status !== "ok"
+                    ? "Unavailable / Failed"
+                    : tls.verified
+                      ? "Valid & Trusted"
+                      : "Untrusted / Invalid"}
               </div>
               <div className="mt-0.5 break-words text-xs text-slate-500">
                 {tls.status !== "ok"
-                  ? "Could not complete a trusted HTTPS handshake."
+                  ? (tls.reason ?? "Could not complete a trusted HTTPS handshake.")
                   : tls.verified
                     ? `Issued by ${tls.issuer ?? "recognised CA"} · ${String(tls.days_remaining ?? 0)}d left${tls.protocol ? ` · ${tls.protocol}` : ""}`
                     : (tls.verify_error ?? "Certificate validation failed.")}
@@ -330,7 +389,7 @@ export function DeepAnalysisPanel({
             <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4">
               <Globe2 className="h-5 w-5 text-emerald-700" />
               <div className="mt-2 text-[11px] font-bold uppercase tracking-wide text-slate-400">
-                DNS & Hosting
+                DNS &amp; Hosting
               </div>
               <div className="font-extrabold text-[#062116]">
                 {data.enrichment.dns.status === "ok"
@@ -350,11 +409,16 @@ export function DeepAnalysisPanel({
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {checksList.map(([name, info]) => (
-                  <div key={name} className="flex items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 text-xs">
-                    <span className="font-semibold capitalize text-slate-800">{name.replace(/_/g, " ")}</span>
-                    <span className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${CHECK_BADGE[info.status]}`}>
-                      {info.status}
-                    </span>
+                  <div key={name} className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold capitalize text-slate-800">{name.replace(/_/g, " ")}</span>
+                      <span className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${CHECK_BADGE[info.status]}`}>
+                        {info.status}
+                      </span>
+                    </div>
+                    <div className="mt-1 truncate text-[11px] text-slate-500" title={info.detail}>
+                      {info.detail}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -404,8 +468,8 @@ export function DeepAnalysisPanel({
             <div className="flex items-start gap-2">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
               <span>
-                Checked feeds: {checkedSources.length > 0 ? checkedSources.join(", ") : "none active"}.{" "}
-                Unavailable / unconfigured: {unavailableSources.length > 0 ? unavailableSources.join(", ") : "none"}.
+                Active threat feeds checked: {checkedSources.length > 0 ? checkedSources.join(", ") : "none active"}.{" "}
+                Unconfigured / unavailable: {unavailableSources.length > 0 ? unavailableSources.join(", ") : "none"}.
               </span>
             </div>
             <div className="pl-6 text-[11px] text-slate-500">

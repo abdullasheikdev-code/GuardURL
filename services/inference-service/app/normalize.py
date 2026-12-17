@@ -6,8 +6,31 @@ import base64
 import hashlib
 import ipaddress
 import re
+import socket
 from dataclasses import dataclass
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
+
+_BLOCKED_INTERNAL_SUFFIXES: tuple[str, ...] = (
+    ".local",
+    ".internal",
+    ".localhost",
+    ".lan",
+    ".corp",
+    ".home.arpa",
+    ".svc",
+    ".cluster.local",
+    ".arpa",
+)
+_BLOCKED_INTERNAL_HOSTS = frozenset(
+    {
+        "localhost",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "169.254.169.254",
+    }
+)
 
 _GOOGLE_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*google\.[a-z]{2,}(?:\.[a-z]{2,})?$")
 _YAHOO_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*yahoo\.[a-z]{2,}(?:\.[a-z]{2,})?$")
@@ -44,21 +67,53 @@ class NormalizedUrl:
     wrapper_url: str | None = None
 
 
-def _is_private_or_reserved_ip(host: str) -> bool:
-    candidate = host.strip("[]").split("%", 1)[0].lower()
+def _parse_ip_flexible(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    candidate = host.strip("[]").split("%", 1)[0].rstrip(".").lower()
     if not candidate:
-        return False
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        return None
     try:
-        ip = ipaddress.ip_address(candidate)
+        return ipaddress.ip_address(candidate)
     except ValueError:
-        try:
-            if candidate.startswith("0x") or candidate.isdigit():
-                val = int(candidate, 16 if candidate.startswith("0x") else 10)
-                if 0 <= val <= 0xFFFFFFFF:
-                    ip = ipaddress.IPv4Address(val)
-        except ValueError:
-            pass
+        pass
+    try:
+        if candidate.startswith("0x") or candidate.isdigit():
+            val = int(candidate, 16 if candidate.startswith("0x") else 10)
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+    except ValueError:
+        pass
+    parts = candidate.split(".")
+    if 2 <= len(parts) <= 4 and all(p for p in parts):
+        if len(parts) == 4:
+            octets: list[int] = []
+            for p in parts:
+                try:
+                    base = 16 if p.startswith("0x") else (8 if len(p) > 1 and p.startswith("0") else 10)
+                    num = int(p, base)
+                except ValueError:
+                    octets = []
+                    break
+                if not (0 <= num <= 255):
+                    octets = []
+                    break
+                octets.append(num)
+            if len(octets) == 4:
+                return ipaddress.IPv4Address(bytes(octets))
+        if all(all(ch in "0123456789abcdefx" for ch in p) for p in parts):
+            try:
+                return ipaddress.IPv4Address(socket.inet_aton(candidate))
+            except OSError:
+                pass
+    return None
+
+
+def _is_private_or_reserved_ip(host: str) -> bool:
+    clean = host.strip("[]").split("%", 1)[0].rstrip(".").lower()
+    if not clean:
+        return False
+    if clean in _BLOCKED_INTERNAL_HOSTS or clean.endswith(_BLOCKED_INTERNAL_SUFFIXES):
+        return True
+    ip = _parse_ip_flexible(clean)
     if ip is None:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -71,6 +126,7 @@ def _is_private_or_reserved_ip(host: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
         or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"))
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("192.0.0.0/24"))
     )
 
 
@@ -138,7 +194,7 @@ def _canonicalize_single(raw_url: str) -> NormalizedUrl:
         except UnicodeError as exc:
             raise ValueError("Invalid internationalized domain name") from exc
         host_key = host_norm
-        if "." not in host_norm and not _is_valid_ip(host_norm) and host_norm != "localhost":
+        if "." not in host_norm and not _is_valid_ip(host_norm) and host_norm not in _BLOCKED_INTERNAL_HOSTS:
             raise ValueError("Hostname must include a valid domain suffix or IP address")
 
     port_suffix = ""
@@ -283,7 +339,7 @@ def canonicalize_url(raw_url: str, *, max_unwrap_hops: int = 3) -> NormalizedUrl
         url_hash=current.url_hash,
         scheme=current.scheme,
         had_credentials=outer.had_credentials or current.had_credentials,
-        is_private_ip=current.is_private_ip,
+        is_private_ip=outer.is_private_ip or current.is_private_ip,
         redirect_unwrapped=True,
         wrapper_host=outer.normalized_host,
         wrapper_url=outer.normalized_url,
@@ -291,8 +347,4 @@ def canonicalize_url(raw_url: str, *, max_unwrap_hops: int = 3) -> NormalizedUrl
 
 
 def _is_valid_ip(candidate: str) -> bool:
-    try:
-        ipaddress.ip_address(candidate)
-    except ValueError:
-        return False
-    return True
+    return _parse_ip_flexible(candidate) is not None

@@ -9,6 +9,7 @@ from guardurl_features.extractor import (
     load_feature_schema,
     write_feature_schema,
 )
+from guardurl_features.risk_engine import UnifiedVerdict, normalize_unified_verdict
 from guardurl_features.url_intel import (
     ParsedUrlComponents,
     UrlThreatSignals,
@@ -23,6 +24,7 @@ __all__ = [
     "FEATURE_VERSION",
     "FeatureExtractor",
     "ParsedUrlComponents",
+    "UnifiedVerdict",
     "UrlThreatSignals",
     "analyze_url_threat_signals",
     "apply_domain_safeguard",
@@ -30,6 +32,7 @@ __all__ = [
     "extract_registered_domain",
     "is_trusted_root_domain",
     "load_feature_schema",
+    "normalize_unified_verdict",
     "parse_url_components",
     "write_feature_schema",
 ]
