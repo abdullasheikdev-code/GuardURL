@@ -21,7 +21,7 @@ psycopg2-binary==2.9.13
 pydantic==2.14.4
 pydantic_core==2.50.5
 pytest==9.2.0
-scikit-learn==1.9.1
+scikit-learn==1.10.0
 scipy==1.17.1
 shap==0.51.0
 slicer==0.0.8
