@@ -4,6 +4,6 @@ numpy==2.4.6
 psycopg2-binary==2.9.13
 pydantic==2.14.4
 python-dotenv==1.2.4
-scikit-learn==1.9.1
+scikit-learn==1.10.0
 scipy==1.17.1
 uvicorn==0.56.0
