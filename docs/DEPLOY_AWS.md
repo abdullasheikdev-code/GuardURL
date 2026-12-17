@@ -1,24 +1,31 @@
 # GuardURL GitHub & AWS Deployment Guide
 
-## 1. Pushing Clean Source Code to GitHub
+## 1. Repository on GitHub
 
-1. Verify no secrets or raw datasets are staged (`.env`, `*.onnx`, `*.parquet`, `mlruns/`, `ml/data/raw/` are all in `.gitignore`):
-   ```bash
-   git status
-   ```
-2. Stage and commit on `main`:
-   ```bash
-   git checkout -b main
-   git add -A
-   git commit -m "chore: initial GuardURL v1.0 monorepo and AWS deploy config"
-   ```
-3. Add your GitHub remote (`abdullasheik.dev@gmail.com` account) and push:
-   ```bash
-   git remote add origin https://github.com/<your-github-username>/guardurl.git
-   git push -u origin main
-   ```
+Tracked cleanly on:
+- `https://github.com/abdullasheikdev-code/GuardURL.git` (`main`)
 
-> **Note:** `ml/export/model.onnx` and `ml/data/processed/urls.parquet` are DVC-tracked and gitignored. Sync `ml/export` and `ml/models` to an S3 bucket before building production containers in CI.
+> **Note:** `ml/export/model.onnx` and `ml/data/processed/urls.parquet` are DVC-tracked and gitignored. Sync `ml/export` and `ml/models` to S3 before or right after provisioning AWS infrastructure.
+
+---
+
+## 1B. Fastest Zero-Install Provisioning via AWS CloudShell + Terraform
+
+Full AWS infrastructure IaC lives in [infra/terraform/](../infra/terraform/README.md) (VPC, Security Group, S3 artifacts bucket, IAM Instance Profile + SSM, Ubuntu 24.04 EC2, Elastic IP, Caddy HTTPS/HTTP proxy, and Docker Compose production bootstrap). Run directly inside **AWS Console -> CloudShell**:
+
+```bash
+git clone https://github.com/abdullasheikdev-code/GuardURL.git
+cd GuardURL/infra/terraform
+terraform init
+terraform apply
+```
+
+Then upload your local `ml/export/` and `ml/models/` folders via **AWS S3 Console** into the `artifacts_s3_uri` printed by Terraform, connect to the instance via **AWS Systems Manager -> Session Manager**, and run:
+```bash
+cd /opt/guardurl
+sudo ./scripts/fetch_artifacts_s3.sh
+sudo docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+```
 
 ---
 

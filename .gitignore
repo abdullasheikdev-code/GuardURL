@@ -114,3 +114,13 @@ mlflow.db-*
 .dvc/tmp/
 .dvc/cache/
 .dvc-remote/
+
+# Terraform state & local plugins
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+override.tf
+override.tf.json

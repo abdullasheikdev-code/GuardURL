@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec > >(tee /var/log/guardurl-bootstrap.log) 2>&1
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends \
+  ca-certificates curl git gnupg lsb-release openssl unzip debian-keyring debian-archive-keyring apt-transport-https
+
+# Install official AWS CLI v2
+ARCH="$(uname -m)"
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$${ARCH}.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp
+/tmp/aws/install --update
+rm -rf /tmp/aws /tmp/awscliv2.zip
+
+# Install Caddy reverse proxy (automatic HTTPS when domain_name is configured)
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+apt-get update -y
+apt-get install -y --no-install-recommends caddy
+
+# Install Docker Engine + Compose v2 plugin
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu \
+  $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
+apt-get update -y
+apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io docker-compose-plugin
+systemctl enable --now docker
+
+# Clone GuardURL
+APP_DIR="/opt/guardurl"
+if [ ! -d "$APP_DIR/.git" ]; then
+  git clone --branch "${github_branch}" --depth 1 "${github_repo_url}" "$APP_DIR"
+else
+  git -C "$APP_DIR" pull --ff-only
+fi
+cd "$APP_DIR"
+
+# Pull ML ONNX/export artifacts from S3
+export GUARDURL_ARTIFACTS_S3_URI="s3://${artifacts_bucket}/guardurl"
+chmod +x scripts/fetch_artifacts_s3.sh
+./scripts/fetch_artifacts_s3.sh || echo "[WARN] Upload ml/export to $GUARDURL_ARTIFACTS_S3_URI then run ./scripts/fetch_artifacts_s3.sh && docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait"
+
+# Generate strong runtime secrets in .env (never committed)
+if [ ! -f .env ]; then
+  TOKEN="$(curl -s -X PUT 'http://169.254.169.254/latest/api/token' -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')"
+  PUB_IP="$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" 'http://169.254.169.254/latest/meta-data/public-ipv4')"
+  if [ -n "${domain_name}" ]; then
+    PUBLIC_ORIGIN="https://${domain_name}"
+  else
+    PUBLIC_ORIGIN="http://$PUB_IP"
+  fi
+
+  cp .env.example .env
+  sed -i "s|replace-with-local-postgres-password|$(openssl rand -hex 24)|g" .env
+  sed -i "s|replace-with-local-app-db-password|$(openssl rand -hex 24)|g" .env
+  sed -i "s|replace-with-local-redis-password|$(openssl rand -hex 24)|g" .env
+  sed -i "s|replace-with-local-minio-access-key|guardurl_$(openssl rand -hex 6)|g" .env
+  sed -i "s|replace-with-local-minio-secret-key|$(openssl rand -hex 24)|g" .env
+  sed -i "s|replace-with-local-dev-jwt-secret-placeholder|$(openssl rand -hex 32)|g" .env
+  sed -i "s|^INFERENCE_ALLOW_DEMO_AUTH=.*|INFERENCE_ALLOW_DEMO_AUTH=${allow_demo_auth}|g" .env
+  sed -i "s|^CORS_ORIGINS=.*|CORS_ORIGINS=$PUBLIC_ORIGIN|g" .env
+  sed -i "s|^PUBLIC_WEB_ORIGIN=.*|PUBLIC_WEB_ORIGIN=$PUBLIC_ORIGIN|g" .env
+  sed -i "s|^PUBLIC_GATEWAY_ORIGIN=.*|PUBLIC_GATEWAY_ORIGIN=$PUBLIC_ORIGIN/gateway|g" .env
+  sed -i "s|^GUARDURL_ARTIFACTS_S3_URI=.*|GUARDURL_ARTIFACTS_S3_URI=$GUARDURL_ARTIFACTS_S3_URI|g" .env
+fi
+
+# Configure Caddy reverse proxy -> GuardURL Next.js (:3000)
+if [ -n "${domain_name}" ]; then
+  cat > /etc/caddy/Caddyfile <<EOF
+${domain_name} {
+  reverse_proxy 127.0.0.1:3000
+}
+EOF
+else
+  cat > /etc/caddy/Caddyfile <<'EOF'
+:80 {
+  reverse_proxy 127.0.0.1:3000
+}
+EOF
+fi
+systemctl restart caddy
+
+# Start full GuardURL stack if ONNX model is available
+if [ -f ml/export/model.onnx ]; then
+  docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+fi
