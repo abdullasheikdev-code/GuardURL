@@ -10,6 +10,7 @@ from guardurl_features.extractor import (
     write_feature_schema,
 )
 from guardurl_features.risk_engine import UnifiedVerdict, normalize_unified_verdict
+from guardurl_features.stage1_detector import evaluate_stage1_layers
 from guardurl_features.url_intel import (
     ParsedUrlComponents,
     UrlThreatSignals,
@@ -28,6 +29,7 @@ __all__ = [
     "UrlThreatSignals",
     "analyze_url_threat_signals",
     "apply_domain_safeguard",
+    "evaluate_stage1_layers",
     "extract",
     "extract_registered_domain",
     "is_trusted_root_domain",

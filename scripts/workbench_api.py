@@ -630,7 +630,7 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         allow_thr = float(thr_cfg["allow_threshold"])
         block_thr = float(thr_cfg["block_threshold"])
 
-    from guardurl_features import normalize_unified_verdict
+    from guardurl_features import evaluate_stage1_layers, normalize_unified_verdict
 
     cal_prob, url_signals, safeguard_note = apply_domain_safeguard(
         target_for_ml,
@@ -758,6 +758,15 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         "confidence_explanation": unified["confidence_explanation"],
         "checks_completed": unified["checks_completed"],
         "checks_unavailable": unified["checks_unavailable"],
+        "detection_layers": evaluate_stage1_layers(
+            target_for_ml,
+            calibrated_prob=round(cal_prob, 6),
+            signals=url_signals,
+            lexical_features={item["name"]: item["value"] for item in all_features},
+            redirect_unwrapped=redirect_unwrapped,
+            wrapper_host=wrapper_host,
+            is_prohibited_internal=is_private_ip,
+        ),
         "is_prohibited_internal": is_private_ip,
         "route_target": route_target,
         "latency_ms": {
@@ -862,6 +871,17 @@ def deep_scan(
     )
     ctx.enrichment = enrich
     outcome = aggregator.decide(ctx)
+    from guardurl_features import evaluate_stage1_layers
+
+    detection_layers = evaluate_stage1_layers(
+        fast["normalized_url"] or req.url,
+        calibrated_prob=float(fast["calibrated_prob"]),
+        lexical_features={f["name"]: f["value"] for f in fast["features"]},
+        enrichment=enrich,
+        redirect_unwrapped=bool(fast["redirect_unwrapped"]),
+        wrapper_host=fast["wrapper_host"],
+        is_prohibited_internal=bool(fast["is_prohibited_internal"]),
+    )
     return {
         "host": host,
         "normalized_url": fast["normalized_url"],
@@ -877,6 +897,7 @@ def deep_scan(
         "confidence_explanation": outcome["confidence_explanation"],
         "checks_completed": outcome["checks_completed"],
         "checks_unavailable": outcome["checks_unavailable"],
+        "detection_layers": detection_layers,
         "unified_verdict": outcome["unified_verdict"],
         "verdict_reason": outcome["verdict_reason"],
         "classification": outcome["classification"],
@@ -928,6 +949,18 @@ def get_overview() -> dict[str, Any]:
         "decisions": _parse_adrs(),
         "checklist": _parse_checklist(),
     }
+
+
+@app.get("/api/v1/benchmark")
+def get_benchmark_report() -> dict[str, Any]:
+    """Return latest generated Stage 11 Competitive Benchmark Lab metrics without fabricated defaults."""
+    bench_path = ROOT_DIR / "ml" / "benchmark" / "benchmark_report.json"
+    if not bench_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Benchmark report not generated yet. Run: python -m ml.benchmark.benchmark_lab",
+        )
+    return json.loads(bench_path.read_text(encoding="utf-8"))
 
 
 @app.get("/api/v1/infra/status")

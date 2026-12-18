@@ -71,6 +71,40 @@
     "wallet",
     "signin"
   ],
+  "retail_brands": [
+    "nike",
+    "adidas",
+    "rayban",
+    "rolex",
+    "dyson",
+    "louisvuitton",
+    "gucci",
+    "shein",
+    "sephora",
+    "zara"
+  ],
+  "storefront_scam_keywords": [
+    "outlet",
+    "clearance",
+    "80off",
+    "90off",
+    "70off",
+    "flashsale",
+    "mega-sale",
+    "replica",
+    "cheap-"
+  ],
+  "scam_campaign_keywords": [
+    "airdrop",
+    "claim-reward",
+    "claim-prize",
+    "bonus-usdt",
+    "free-crypto",
+    "free-rbx",
+    "gift-claim",
+    "kyc-verify",
+    "unlock-reward"
+  ],
   "common_generic_tlds": [
     "com",
     "org",

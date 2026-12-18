@@ -78,6 +78,9 @@ def _load_intel_config() -> dict[str, Any]:
             str(x).lower() for x in raw.get("shared_hosting_roots", ())
         ),
         "suspicious_keywords": tuple(str(x).lower() for x in raw["suspicious_keywords"]),
+        "retail_brands": tuple(str(x).lower() for x in raw.get("retail_brands", ())),
+        "storefront_scam_keywords": tuple(str(x).lower() for x in raw.get("storefront_scam_keywords", ())),
+        "scam_campaign_keywords": tuple(str(x).lower() for x in raw.get("scam_campaign_keywords", ())),
         "common_generic_tlds": frozenset(str(x).lower() for x in raw["common_generic_tlds"]),
         "abused_tlds": frozenset(str(x).lower() for x in raw["abused_tlds"]),
         "search_engine_slds": frozenset(str(x).lower() for x in raw.get("search_engine_slds", ())),
@@ -144,6 +147,10 @@ class UrlThreatSignals:
     matched_brands_high: tuple[str, ...]
     matched_brands_path: tuple[str, ...]
     matched_brands_query_info: tuple[str, ...]
+    typosquatting_detected: bool = False
+    fake_storefront_cue: bool = False
+    scam_campaign_cue: bool = False
+    matched_retail_brands: tuple[str, ...] = ()
 
 
 _EMPTY_COMPONENTS = ParsedUrlComponents(
@@ -404,11 +411,11 @@ def analyze_url_threat_signals(
     sub_folded = sub_lower.translate(_LEET_AND_CONFUSABLE_MAP)
     path_lower = comp.path.lower()
     query_lower = comp.query.lower()
-    allow_fuzzy_brand = is_puny or suspicious_host_path_hits > 0
 
     high_brands: list[str] = []
     path_brands: list[str] = []
     query_brands: list[str] = []
+    typosquatting_detected = False
 
     sub_hits = 0
     dom_impersonation_hits = 0
@@ -417,9 +424,12 @@ def analyze_url_threat_signals(
 
     for brand in brands:
         in_sub = not official_trusted and (brand in sub_lower or brand in sub_folded)
+        fuzzy_ok = not reputable_domain and (len(brand) >= 6 or is_puny or suspicious_host_path_hits > 0)
         in_dom = not official_trusted and _brand_matches_sld(
-            brand, comp.sld, allow_fuzzy=allow_fuzzy_brand
+            brand, comp.sld, allow_fuzzy=fuzzy_ok
         )
+        if in_dom and not official_trusted and brand not in comp.sld:
+            typosquatting_detected = True
         if in_sub:
             sub_hits += 1
         if in_dom:
@@ -435,6 +445,25 @@ def analyze_url_threat_signals(
         if brand in query_lower:
             query_hits += 1
             query_brands.append(brand)
+
+    # Retail fake storefront & scam campaign pattern signals (only outside official/reputable domains)
+    top_tld = comp.suffix.split(".")[-1] if comp.suffix else ""
+    is_abused_tld = top_tld in cfg["abused_tlds"]
+    retail_hits = [
+        rb
+        for rb in cfg["retail_brands"]
+        if not reputable_domain and rb != comp.sld and rb in host_path_lower
+    ]
+    storefront_kw_hits = sum(1 for kw in cfg["storefront_scam_keywords"] if kw in host_path_lower)
+    scam_kw_hits = sum(1 for kw in cfg["scam_campaign_keywords"] if kw in host_path_lower)
+
+    fake_storefront_cue = not reputable_domain and (
+        (bool(retail_hits) and (storefront_kw_hits > 0 or is_abused_tld))
+        or (storefront_kw_hits >= 2 and is_abused_tld)
+    )
+    scam_campaign_cue = not reputable_domain and scam_kw_hits > 0 and (
+        is_abused_tld or _is_shared_or_shortener(comp.host, comp.registered_domain) or storefront_kw_hits > 0 or suspicious_host_path_hits > 0 or sub_hits > 0 or bool(retail_hits)
+    )
 
     # Tranco reputable domain stays trusted only if free of subdomain/domain impersonation or phishing paths
     trusted_root = official_trusted or (
@@ -467,9 +496,14 @@ def analyze_url_threat_signals(
             break
 
     tier: Literal["high", "medium", "low", "none"]
-    if sub_hits > 0 or dom_impersonation_hits > 0 or (path_hits > 0 and suspicious_host_path_hits > 0):
+    if (
+        sub_hits > 0
+        or dom_impersonation_hits > 0
+        or (path_hits > 0 and suspicious_host_path_hits > 0)
+        or typosquatting_detected
+    ):
         tier = "high"
-    elif path_hits > 0:
+    elif path_hits > 0 or fake_storefront_cue or scam_campaign_cue:
         tier = "medium"
     elif open_redirect_untrusted:
         tier = "medium"
@@ -495,6 +529,10 @@ def analyze_url_threat_signals(
         matched_brands_high=tuple(high_brands),
         matched_brands_path=tuple(path_brands),
         matched_brands_query_info=tuple(query_brands),
+        typosquatting_detected=typosquatting_detected,
+        fake_storefront_cue=fake_storefront_cue,
+        scam_campaign_cue=scam_campaign_cue,
+        matched_retail_brands=tuple(retail_hits),
     )
 
 
@@ -550,6 +588,7 @@ def apply_domain_safeguard(
         not signals.is_trusted_root
         and (
             signals.domain_brand_impersonation_hits > 0
+            or signals.typosquatting_detected
             or (signals.subdomain_brand_hits > 0 and signals.suspicious_host_path_hits > 0)
             or (signals.path_brand_hits > 0 and signals.suspicious_host_path_hits > 0)
             or punycode_phish
@@ -561,9 +600,23 @@ def apply_domain_safeguard(
         note = (
             "High-risk IDN/Punycode lookalike phishing domain"
             if punycode_phish
-            else "High-risk brand impersonation outside official root domain"
+            else (
+                "High-risk typosquatting lookalike domain"
+                if signals.typosquatting_detected
+                else "High-risk brand impersonation outside official root domain"
+            )
         )
         return score, signals, note
+
+    # 2b. Fake storefront / scam campaign guardrail (elevate into slow-path review or high risk)
+    if not signals.is_trusted_root and (signals.fake_storefront_cue or signals.scam_campaign_cue):
+        review_floor = round(max(score, max(0.55, block_threshold * 0.90)), 6)
+        note = (
+            "Detected fake storefront discount/brand lure pattern outside official domain"
+            if signals.fake_storefront_cue
+            else "Detected giveaway/airdrop scam campaign pattern outside verified domain"
+        )
+        return review_floor, signals, note
 
     # 3. Unknown domains outside curated and Tranco reputable lists are NEVER automatically
     # classified as safe; keep calibrated ML probability + route ambiguous/abused-TLD domains

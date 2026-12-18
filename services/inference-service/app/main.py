@@ -481,7 +481,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 tenant_action=lookup.tenant_policy_action,
             )
 
-        from guardurl_features import normalize_unified_verdict
+        from guardurl_features import evaluate_stage1_layers, normalize_unified_verdict
 
         unified = normalize_unified_verdict(
             stage="FAST_PATH",
@@ -495,6 +495,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             policy_override=policy_override,
             brand_risk_tier=brand_risk_tier,
             trusted_root_https=trusted_root_domain,
+        )
+        detection_layers = evaluate_stage1_layers(
+            norm.normalized_url,
+            calibrated_prob=cal_prob,
+            lexical_features=lexical_features,
+            redirect_unwrapped=norm.redirect_unwrapped,
+            wrapper_host=norm.wrapper_host,
+            is_prohibited_internal=norm.is_private_ip,
         )
 
         should_dispatch = (
@@ -584,6 +592,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "confidence_explanation": unified["confidence_explanation"],
             "checks_completed": unified["checks_completed"],
             "checks_unavailable": unified["checks_unavailable"],
+            "detection_layers": detection_layers,
             "is_prohibited_internal": norm.is_private_ip,
             "policy_override": policy_override,
             "policy_match": lookup.tenant_policy_match,
