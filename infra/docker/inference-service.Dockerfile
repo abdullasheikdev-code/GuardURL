@@ -38,7 +38,8 @@ COPY scripts/fetch_artifacts_s3.sh /app/scripts/fetch_artifacts_s3.sh
 COPY services/inference-service /app/services/inference-service
 
 # Warm tldextract public suffix snapshot into image cache for zero-network runtime
-RUN /opt/venv/bin/python -c "from guardurl_features import extract; extract(['https://example.com'])" \
+RUN mkdir -p /tmp/.tldextract_cache \
+    && /opt/venv/bin/python -c "from guardurl_features import extract; extract(['https://example.com'])" \
     && chown -R guardurl:guardurl /app /tmp/.tldextract_cache
 
 USER guardurl

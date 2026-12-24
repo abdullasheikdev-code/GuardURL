@@ -40,7 +40,8 @@ COPY docs /app/docs
 COPY README.md /app/README.md
 COPY scripts /app/scripts
 
-RUN /opt/venv/bin/python -c "from guardurl_features import extract; extract(['https://example.com'])" \
+RUN mkdir -p /tmp/.tldextract_cache \
+    && /opt/venv/bin/python -c "from guardurl_features import extract; extract(['https://example.com'])" \
     && chown -R guardurl:guardurl /app /tmp/.tldextract_cache
 
 USER guardurl

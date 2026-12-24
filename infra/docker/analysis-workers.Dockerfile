@@ -35,7 +35,8 @@ COPY libs/schemas /app/libs/schemas
 COPY ml/export /app/ml/export
 COPY services/analysis-workers /app/services/analysis-workers
 
-RUN /opt/venv/bin/python -c "from guardurl_features import extract; extract(['https://example.com'])" \
+RUN mkdir -p /tmp/.tldextract_cache \
+    && /opt/venv/bin/python -c "from guardurl_features import extract; extract(['https://example.com'])" \
     && chown -R guardurl:guardurl /app /tmp/.tldextract_cache
 
 USER guardurl
