@@ -23,7 +23,7 @@ pydantic_core==2.50.5
 pytest==9.2.0
 scikit-learn==1.9.1
 scipy==1.17.1
-shap==0.51.0
+shap==0.54.1
 slicer==0.0.8
 tldextract==5.4.0
 tqdm==4.70.1
