@@ -1,5 +1,5 @@
 # Isolated Playwright DOM/Screenshot Sandbox Container (no ML dependencies; context: '.')
-FROM mcr.microsoft.com/playwright/python:v1.50.0-noble AS runtime
+FROM mcr.microsoft.com/playwright/python:v1.66.1-noble AS runtime
 
 ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
