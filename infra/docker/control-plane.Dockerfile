@@ -1,4 +1,4 @@
-FROM eclipse-temurin:21-jdk-jammy AS build
+FROM eclipse-temurin:25-jdk-jammy AS build
 WORKDIR /workspace
 
 COPY mvnw .
@@ -9,7 +9,7 @@ COPY src src
 
 RUN chmod +x mvnw && ./mvnw -B -DskipTests package
 
-FROM eclipse-temurin:21-jre-jammy AS runtime
+FROM eclipse-temurin:25-jre-jammy AS runtime
 WORKDIR /app
 
 RUN groupadd --system guardurl && useradd --system --gid guardurl guardurl
