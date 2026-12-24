@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 
-const WORKBENCH_ORIGIN = process.env.GUARDURL_WORKBENCH_API_URL ?? "http://127.0.0.1:8000";
+const WORKBENCH_ORIGIN = (
+  process.env.GUARDURL_WORKBENCH_API_URL?.trim() || "http://127.0.0.1:8000"
+).replace(/\/+$/, "");
 
 export async function GET(
   req: Request,
