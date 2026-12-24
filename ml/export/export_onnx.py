@@ -13,13 +13,10 @@ from typing import Any
 import joblib
 import mlflow
 import numpy as np
-import onnx
 import onnxruntime as ort
 import pandas as pd
 from dotenv import load_dotenv
 from guardurl_features import FEATURE_NAMES, FEATURE_VERSION, extract, write_feature_schema
-from onnxmltools import convert_lightgbm
-from onnxmltools.convert.common.data_types import FloatTensorType
 
 PROCESSED_DIR = Path(__file__).resolve().parents[1] / "data" / "processed"
 MODELS_DIR = Path(__file__).resolve().parents[1] / "models"
@@ -356,6 +353,10 @@ def run_export(
     enable_mlflow: bool = True,
     tracking_uri: str | None = None,
 ) -> dict[str, Any]:
+    import onnx
+    from onnxmltools import convert_lightgbm
+    from onnxmltools.convert.common.data_types import FloatTensorType
+
     export_dir.mkdir(parents=True, exist_ok=True)
     lgbm_model = joblib.load(models_dir / "lightgbm_fast.joblib")
     calibrator = joblib.load(models_dir / "calibrator.joblib")
