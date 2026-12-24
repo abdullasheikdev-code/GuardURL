@@ -15,7 +15,7 @@ COPY libs/schemas /app/libs/schemas
 COPY services/sandbox-service /app/services/sandbox-service
 
 RUN pip install --no-cache-dir -r /app/requirements.txt \
-    && pip install --no-cache-dir --no-deps --no-build-isolation -e /app/libs/schemas \
+    && pip install --no-cache-dir --no-deps /app/libs/schemas \
     && groupadd --system guardurl && useradd --system --gid guardurl --home-dir /app guardurl \
     && mkdir -p /tmp/.tldextract_cache \
     && chown -R guardurl:guardurl /app /tmp/.tldextract_cache

@@ -12,7 +12,7 @@ COPY libs/schemas /build/libs/schemas
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install -r /build/requirements.txt \
-    && /opt/venv/bin/pip install --no-deps --no-build-isolation -e /build/libs/schemas
+    && /opt/venv/bin/pip install --no-deps /build/libs/schemas
 
 FROM python:3.11.11-slim-bookworm AS runtime
 

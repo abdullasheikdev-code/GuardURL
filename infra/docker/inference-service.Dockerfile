@@ -15,7 +15,7 @@ COPY libs/schemas /build/libs/schemas
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install --upgrade pip \
     && /opt/venv/bin/pip install -r /build/requirements.txt \
-    && /opt/venv/bin/pip install --no-deps --no-build-isolation -e /build/ml/features -e /build/libs/schemas
+    && /opt/venv/bin/pip install --no-deps /build/ml/features /build/libs/schemas
 
 FROM python:3.11-slim AS runtime
 
