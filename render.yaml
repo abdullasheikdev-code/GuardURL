@@ -1,0 +1,216 @@
+# GuardURL Render Blueprint (Pre-AWS Cloud Staging / Production Deployment)
+# Repository: https://github.com/abdullasheikdev-code/GuardURL
+# Deploy this Blueprint on https://dashboard.render.com -> New -> Blueprint
+# Then deploy apps/web-dashboard on Vercel pointing GUARDURL_*_URL env vars at these Render URLs.
+
+databases:
+  - name: guardurl-postgres
+    plan: free
+    databaseName: guardurl
+    user: guardurl_app
+
+envVarGroups:
+  - name: guardurl-shared-secrets
+    envVars:
+      - key: GUARDURL_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_ISSUER
+        value: guardurl-auth
+      - key: JWT_AUDIENCE
+        value: guardurl-api
+      - key: INFERENCE_ALLOW_DEMO_AUTH
+        value: "false"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: WORKBENCH_CORS_ORIGINS
+        sync: false
+      - key: WORKBENCH_CORS_ORIGIN_REGEX
+        value: "https://.*\\.vercel\\.app"
+      - key: GUARDURL_ARTIFACTS_URL
+        sync: false
+
+services:
+  - type: keyvalue
+    name: guardurl-redis
+    plan: free
+    maxmemoryPolicy: allkeys-lru
+    ipAllowList: []
+
+  - type: web
+    name: guardurl-inference-service
+    runtime: docker
+    repo: https://github.com/abdullasheikdev-code/GuardURL
+    branch: main
+    plan: free
+    dockerfilePath: ./infra/docker/inference-service.Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - fromGroup: guardurl-shared-secrets
+      - key: INFERENCE_HOST
+        value: 0.0.0.0
+      - key: INFERENCE_WORKERS
+        value: "1"
+      - key: INFERENCE_REDIS_REQUIRED
+        value: "false"
+      - key: KAFKA_SLOW_PATH_ENABLED
+        value: "false"
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: guardurl-redis
+          property: connectionString
+      - key: POSTGRES_HOST
+        fromDatabase:
+          name: guardurl-postgres
+          property: host
+      - key: POSTGRES_PORT
+        fromDatabase:
+          name: guardurl-postgres
+          property: port
+      - key: POSTGRES_DB
+        fromDatabase:
+          name: guardurl-postgres
+          property: database
+      - key: POSTGRES_USER
+        fromDatabase:
+          name: guardurl-postgres
+          property: user
+      - key: POSTGRES_PASSWORD
+        fromDatabase:
+          name: guardurl-postgres
+          property: password
+
+  - type: web
+    name: guardurl-workbench-api
+    runtime: docker
+    repo: https://github.com/abdullasheikdev-code/GuardURL
+    branch: main
+    plan: free
+    dockerfilePath: ./infra/docker/workbench-api.Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v1/contracts
+    envVars:
+      - fromGroup: guardurl-shared-secrets
+      - key: POSTGRES_HOST
+        fromDatabase:
+          name: guardurl-postgres
+          property: host
+      - key: POSTGRES_PORT
+        fromDatabase:
+          name: guardurl-postgres
+          property: port
+      - key: POSTGRES_DB
+        fromDatabase:
+          name: guardurl-postgres
+          property: database
+      - key: POSTGRES_USER
+        fromDatabase:
+          name: guardurl-postgres
+          property: user
+      - key: POSTGRES_PASSWORD
+        fromDatabase:
+          name: guardurl-postgres
+          property: password
+      - key: REDIS_HOST
+        fromService:
+          type: keyvalue
+          name: guardurl-redis
+          property: host
+      - key: REDIS_PORT
+        fromService:
+          type: keyvalue
+          name: guardurl-redis
+          property: port
+
+  - type: web
+    name: guardurl-control-plane
+    runtime: docker
+    repo: https://github.com/abdullasheikdev-code/GuardURL
+    branch: main
+    plan: free
+    dockerfilePath: ./infra/docker/control-plane.Dockerfile
+    dockerContext: ./services/control-plane
+    healthCheckPath: /actuator/health
+    envVars:
+      - fromGroup: guardurl-shared-secrets
+      - key: CONTROL_PLANE_HOST
+        value: 0.0.0.0
+      - key: KAFKA_FEEDBACK_ENABLED
+        value: "false"
+      - key: INFERENCE_SERVICE_URL
+        sync: false
+      - key: PUBLIC_WEB_ORIGIN
+        sync: false
+      - key: PUBLIC_GATEWAY_ORIGIN
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: POSTGRES_HOST
+        fromDatabase:
+          name: guardurl-postgres
+          property: host
+      - key: POSTGRES_PORT
+        fromDatabase:
+          name: guardurl-postgres
+          property: port
+      - key: POSTGRES_DB
+        fromDatabase:
+          name: guardurl-postgres
+          property: database
+      - key: POSTGRES_USER
+        fromDatabase:
+          name: guardurl-postgres
+          property: user
+      - key: POSTGRES_PASSWORD
+        fromDatabase:
+          name: guardurl-postgres
+          property: password
+      - key: REDIS_HOST
+        fromService:
+          type: keyvalue
+          name: guardurl-redis
+          property: host
+      - key: REDIS_PORT
+        fromService:
+          type: keyvalue
+          name: guardurl-redis
+          property: port
+
+  - type: web
+    name: guardurl-realtime-service
+    runtime: docker
+    repo: https://github.com/abdullasheikdev-code/GuardURL
+    branch: main
+    plan: free
+    dockerfilePath: ./infra/docker/realtime-service.Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: guardurl-shared-secrets
+      - key: REALTIME_HOST
+        value: 0.0.0.0
+      - key: KAFKA_REALTIME_ENABLED
+        value: "false"
+      - key: REALTIME_CORS_ORIGINS
+        sync: false
+
+  - type: web
+    name: guardurl-copilot-service
+    runtime: docker
+    repo: https://github.com/abdullasheikdev-code/GuardURL
+    branch: main
+    plan: free
+    dockerfilePath: ./infra/docker/copilot-service.Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - fromGroup: guardurl-shared-secrets

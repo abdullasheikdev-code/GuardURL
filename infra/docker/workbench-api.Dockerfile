@@ -47,6 +47,6 @@ USER guardurl
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --retries=5 --start-period=10s \
-  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/contracts', timeout=2)"]
+  CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\",\"8000\")}/api/v1/contracts', timeout=2)"]
 
-CMD ["uvicorn", "scripts.workbench_api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "python /app/scripts/fetch_artifacts.py || true; exec uvicorn scripts.workbench_api:app --host 0.0.0.0 --port ${PORT:-8000}"]

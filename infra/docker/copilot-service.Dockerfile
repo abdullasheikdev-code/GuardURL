@@ -31,6 +31,6 @@ USER guardurl
 EXPOSE 8095
 
 HEALTHCHECK --interval=15s --timeout=5s --retries=5 --start-period=10s \
-  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/healthz', timeout=2)"]
+  CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\",\"8095\")}/healthz', timeout=2)"]
 
-CMD ["uvicorn", "app.main:app", "--app-dir", "/app/services/copilot-service", "--host", "0.0.0.0", "--port", "8095"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --app-dir /app/services/copilot-service --host 0.0.0.0 --port ${PORT:-8095}"]

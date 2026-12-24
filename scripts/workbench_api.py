@@ -157,9 +157,20 @@ app = FastAPI(
     description="Local interactive bridge serving Phase 2 ONNX/SHAP scoring and Phase 0-1 telemetry.",
 )
 
+_WORKBENCH_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "WORKBENCH_CORS_ORIGINS",
+        os.getenv("CORS_ORIGINS", "http://127.0.0.1:3000,http://localhost:3000"),
+    ).split(",")
+    if origin.strip()
+]
+_WORKBENCH_CORS_REGEX = os.getenv("WORKBENCH_CORS_ORIGIN_REGEX", "").strip() or None
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:3000", "http://localhost:3000"],
+    allow_origins=_WORKBENCH_CORS_ORIGINS,
+    allow_origin_regex=_WORKBENCH_CORS_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -557,12 +568,21 @@ def _validate_against_schema_basic(schema: dict[str, Any], payload: Any, path: s
 
 @app.get("/api/v1/health")
 def health() -> dict[str, Any]:
-    runtime = _load_runtime()
-    return {
-        "status": "ok",
-        "feature_version": FEATURE_VERSION,
-        "calibration_method": runtime["thresholds"]["calibration"]["selected_method"],
-    }
+    try:
+        runtime = _load_runtime()
+        return {
+            "status": "ok",
+            "artifacts_ready": True,
+            "feature_version": FEATURE_VERSION,
+            "calibration_method": runtime["thresholds"]["calibration"]["selected_method"],
+        }
+    except RuntimeError as exc:
+        return {
+            "status": "degraded",
+            "artifacts_ready": False,
+            "feature_version": FEATURE_VERSION,
+            "detail": str(exc),
+        }
 
 
 @lru_cache(maxsize=1)
@@ -591,7 +611,13 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         cached = _FAST_SCAN_CACHE.get(raw_url)
         if cached and (time.monotonic() - cached[0]) < 60.0:
             return dict(cached[1])
-    runtime = _load_runtime()
+    try:
+        runtime = _load_runtime()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"ML artifacts not loaded yet: {exc}",
+        ) from exc
 
     normalizer = _load_normalizer()
     redirect_unwrapped = False
@@ -1106,8 +1132,18 @@ def get_deep_scan_status(
 
 @app.get("/api/v1/overview")
 def get_overview() -> dict[str, Any]:
-    report = json.loads((ML_MODELS_DIR / "evaluation_report.json").read_text(encoding="utf-8"))
-    export_summary = json.loads((ML_EXPORT_DIR / "export_summary.json").read_text(encoding="utf-8"))
+    eval_path = ML_MODELS_DIR / "evaluation_report.json"
+    export_path = ML_EXPORT_DIR / "export_summary.json"
+    if not eval_path.exists() or not export_path.exists():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "ML evaluation/export artifacts are not present yet. "
+                "Set GUARDURL_ARTIFACTS_URL or GUARDURL_ARTIFACTS_S3_URI, or run ml.training.train_fast and ml.export.export_onnx."
+            ),
+        )
+    report = json.loads(eval_path.read_text(encoding="utf-8"))
+    export_summary = json.loads(export_path.read_text(encoding="utf-8"))
     cleaning_audit = (
         json.loads(CLEANING_AUDIT_JSON.read_text(encoding="utf-8")).get("audit", {})
         if CLEANING_AUDIT_JSON.exists()

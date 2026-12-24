@@ -33,6 +33,8 @@ COPY --from=builder /opt/venv /opt/venv
 COPY ml/features /app/ml/features
 COPY libs/schemas /app/libs/schemas
 COPY ml/export /app/ml/export
+COPY scripts/fetch_artifacts.py /app/scripts/fetch_artifacts.py
+COPY scripts/fetch_artifacts_s3.sh /app/scripts/fetch_artifacts_s3.sh
 COPY services/inference-service /app/services/inference-service
 
 # Warm tldextract public suffix snapshot into image cache for zero-network runtime
@@ -44,6 +46,6 @@ USER guardurl
 EXPOSE 8001
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 --start-period=5s \
-  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
+  CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\",\"8001\")}/healthz', timeout=2)"]
 
-CMD ["uvicorn", "app.main:app", "--app-dir", "/app/services/inference-service", "--host", "0.0.0.0", "--port", "8001", "--workers", "1", "--no-access-log"]
+CMD ["sh", "-c", "python /app/scripts/fetch_artifacts.py --strict && exec uvicorn app.main:app --app-dir /app/services/inference-service --host 0.0.0.0 --port ${PORT:-8001} --workers ${INFERENCE_WORKERS:-1} --no-access-log"]

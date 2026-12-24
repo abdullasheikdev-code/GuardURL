@@ -38,7 +38,7 @@ export function loadConfig(): RealtimeConfig {
 
   return {
     host: process.env.REALTIME_HOST ?? "127.0.0.1",
-    port: Number(process.env.REALTIME_PORT ?? "8090"),
+    port: Number(process.env.PORT ?? process.env.REALTIME_PORT ?? "8090"),
     jwtSecret,
     corsOrigins: corsRaw
       .split(",")

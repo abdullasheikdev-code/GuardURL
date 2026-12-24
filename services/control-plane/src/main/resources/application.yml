@@ -1,6 +1,6 @@
 server:
   address: ${CONTROL_PLANE_HOST:127.0.0.1}
-  port: ${CONTROL_PLANE_PORT:8085}
+  port: ${PORT:${CONTROL_PLANE_PORT:8085}}
 
 spring:
   application:

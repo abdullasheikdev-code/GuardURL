@@ -12,7 +12,7 @@ Verdicts flow into PostgreSQL 17 (with tenant RLS policies across `threat_graph`
 
 ## Architecture & Repository Map
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEPLOY_AWS.md](docs/DEPLOY_AWS.md), and [infra/terraform/README.md](infra/terraform/README.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEPLOY_RENDER_VERCEL.md](docs/DEPLOY_RENDER_VERCEL.md), [docs/DEPLOY_AWS.md](docs/DEPLOY_AWS.md), and [infra/terraform/README.md](infra/terraform/README.md).
 
 | Path | Purpose | Tech Stack | Owner Phase |
 | --- | --- | --- | --- |
@@ -38,7 +38,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEPLOY_AWS.md](docs/DEPL
 
 ## Full-Stack Production Deployment
 
-### Option 1: Docker Compose Production Stack (Single-Host / EC2)
+### Option 1: Vercel + Render Blueprint (Fastest Cloud Deploy Before AWS)
+
+Deploy the Next.js frontend on **Vercel** (`apps/web-dashboard`) and all backend services + PostgreSQL + Redis on **Render** (`render.yaml`), strictly linked to `https://github.com/abdullasheikdev-code/GuardURL`. See [docs/DEPLOY_RENDER_VERCEL.md](docs/DEPLOY_RENDER_VERCEL.md).
+
+### Option 2: Docker Compose Production Stack (Single-Host / EC2)
 
 ```bash
 git clone https://github.com/abdullasheikdev-code/GuardURL.git
@@ -49,7 +53,7 @@ cp .env.example .env
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
 ```
 
-### Option 2: AWS Provisioning (Terraform + S3 + ECR/EKS)
+### Option 3: AWS Provisioning (Terraform + S3 + ECR/EKS)
 
 Full cloud provisioning is documented in [docs/DEPLOY_AWS.md](docs/DEPLOY_AWS.md) and [infra/terraform/README.md](infra/terraform/README.md).
 

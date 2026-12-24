@@ -340,12 +340,15 @@ export function ControlPlaneConsoleView({
   const activeKeysCount = (workspace?.api_keys ?? []).filter((k) => k.active).length;
   const memberCount = (workspace?.members ?? []).length;
 
+  const gatewayOrigin =
+    typeof window !== "undefined" ? `${window.location.origin}/gateway` : "http://127.0.0.1:8085";
+
   const snippetText = createdKeySecret
     ? snippetLang === "curl"
-      ? `curl -X POST http://127.0.0.1:8085/api/v1/scans/check \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ${createdKeySecret.raw_key}" \\\n  -d '{"url": "https://example.org/verify"}'`
+      ? `curl -X POST ${gatewayOrigin}/api/v1/scans/check \\\n  -H "Content-Type: application/json" \\\n  -H "X-API-Key: ${createdKeySecret.raw_key}" \\\n  -d '{"url": "https://example.org/verify"}'`
       : snippetLang === "js"
-        ? `const res = await fetch("http://127.0.0.1:8085/api/v1/scans/check", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "X-API-Key": "${createdKeySecret.raw_key}"\n  },\n  body: JSON.stringify({ url: "https://example.org/verify" })\n});`
-        : `import requests\nresp = requests.post(\n    "http://127.0.0.1:8085/api/v1/scans/check",\n    headers={"X-API-Key": "${createdKeySecret.raw_key}"},\n    json={"url": "https://example.org/verify"}\n)`
+        ? `const res = await fetch("${gatewayOrigin}/api/v1/scans/check", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "X-API-Key": "${createdKeySecret.raw_key}"\n  },\n  body: JSON.stringify({ url: "https://example.org/verify" })\n});`
+        : `import requests\nresp = requests.post(\n    "${gatewayOrigin}/api/v1/scans/check",\n    headers={"X-API-Key": "${createdKeySecret.raw_key}"},\n    json={"url": "https://example.org/verify"}\n)`
     : "";
 
   return (
