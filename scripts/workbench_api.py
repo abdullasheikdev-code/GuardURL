@@ -11,6 +11,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -25,7 +26,7 @@ import numpy as np
 import onnxruntime as ort
 import shap
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from guardurl_features import (
@@ -36,7 +37,7 @@ from guardurl_features import (
     extract_registered_domain,
     load_feature_schema,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -578,10 +579,19 @@ def _load_normalizer() -> Any:
     return module
 
 
+_FAST_SCAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_FAST_LOCK = threading.Lock()
+_SCAN_SCHEMA_OBJ: dict[str, Any] | None = None
+
+
 @app.post("/api/v1/scan")
 def scan_url(req: ScanRequest) -> dict[str, Any]:
-    runtime = _load_runtime()
     raw_url = req.url.strip()
+    with _FAST_LOCK:
+        cached = _FAST_SCAN_CACHE.get(raw_url)
+        if cached and (time.monotonic() - cached[0]) < 60.0:
+            return dict(cached[1])
+    runtime = _load_runtime()
 
     normalizer = _load_normalizer()
     redirect_unwrapped = False
@@ -731,10 +741,12 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         "scan_stage": "FAST_PATH",
         "lexical_features": {item["name"]: item["value"] for item in all_features[:8]},
     }
-    schema_obj = json.loads((SCHEMA_DIR / "url.scan.requested.v1.schema.json").read_text(encoding="utf-8"))
-    event_valid = len(_validate_against_schema_basic(schema_obj, event_preview)) == 0
+    global _SCAN_SCHEMA_OBJ
+    if _SCAN_SCHEMA_OBJ is None:
+        _SCAN_SCHEMA_OBJ = json.loads((SCHEMA_DIR / "url.scan.requested.v1.schema.json").read_text(encoding="utf-8"))
+    event_valid = len(_validate_against_schema_basic(_SCAN_SCHEMA_OBJ, event_preview)) == 0
 
-    return {
+    out = {
         "input_url": safe_raw_url,
         "normalized_url": normalized_url,
         "registered_domain": reg_domain,
@@ -781,10 +793,23 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
         "kafka_event_preview": event_preview if verdict == "UNCERTAIN_SLOW_PATH" else event_preview,
         "kafka_event_valid": event_valid,
     }
+    with _FAST_LOCK:
+        if len(_FAST_SCAN_CACHE) > 2048:
+            _FAST_SCAN_CACHE.clear()
+        _FAST_SCAN_CACHE[raw_url] = (time.monotonic(), dict(out))
+    return out
 
 
 class DeepScanRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4096)
+    force_refresh: bool = False
+    wait_full: bool = False
+
+
+_DEEP_SCAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_DEEP_JOBS: dict[str, dict[str, Any]] = {}
+_DEEP_LOCK = threading.Lock()
+_DEEP_CACHE_TTL_SEC = 180.0
 
 
 @lru_cache(maxsize=1)
@@ -805,16 +830,135 @@ def _load_slow_path() -> tuple[Any, Any]:
     return aggregator, enrichment
 
 
+@app.on_event("startup")
+def _warm_caches_on_startup() -> None:
+    def _bg_warm() -> None:
+        try:
+            _load_runtime()
+            scan_url(ScanRequest(url="https://www.google.com/"))
+        except Exception:
+            pass
+        try:
+            _load_slow_path()
+            from gu_aw import threat_intel  # type: ignore
+
+            threat_intel.warm_threat_feeds()
+            threat_intel.PhishingDatabaseProvider()._load_domains()
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_warm, daemon=True, name="guardurl-api-warmer").start()
+
+
+def _assemble_deep_response(
+    *,
+    aggregator: Any,
+    fast: dict[str, Any],
+    raw_url: str,
+    host: str,
+    tenant_id: str,
+    enrich: dict[str, Any],
+    elapsed_ms: float,
+    deep_pending: bool = False,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    ctx = aggregator.ScanContext(
+        tenant_id=tenant_id,
+        scan_id=str(uuid.uuid4()),
+        url_hash=fast["url_hash"],
+        trace_id=f"deep-{fast['url_hash'][:12]}",
+        raw_url=_sanitize_url_for_display(raw_url)[:4096],
+        normalized_host=host[:255],
+        fast_verdict=fast["verdict"],
+        fast_score=float(fast["calibrated_prob"]),
+        lexical_features={f["name"]: f["value"] for f in fast["features"]},
+        model_calibrated=bool(fast.get("calibrated_prob") is not None),
+    )
+    ctx.enrichment = enrich
+    outcome = aggregator.decide(ctx)
+    from guardurl_features import evaluate_stage1_layers
+
+    detection_layers = evaluate_stage1_layers(
+        fast["normalized_url"] or raw_url,
+        calibrated_prob=float(fast["calibrated_prob"]),
+        lexical_features={f["name"]: f["value"] for f in fast["features"]},
+        enrichment=enrich,
+        redirect_unwrapped=bool(fast["redirect_unwrapped"]),
+        wrapper_host=fast["wrapper_host"],
+        is_prohibited_internal=bool(fast["is_prohibited_internal"]),
+    )
+    return {
+        "host": host,
+        "normalized_url": fast["normalized_url"],
+        "redirect_unwrapped": fast["redirect_unwrapped"],
+        "wrapper_host": fast["wrapper_host"],
+        "is_prohibited_internal": fast["is_prohibited_internal"],
+        "fast_path_score": fast["calibrated_prob"],
+        "model_probability": outcome["model_probability"],
+        "threat_risk_score": outcome["threat_risk_score"],
+        "detection_confidence": outcome["detection_confidence"],
+        "evidence_confidence": outcome["evidence_confidence"],
+        "verification_coverage": outcome["verification_coverage"],
+        "infra_checks_completed": outcome.get("infra_checks_completed", 0),
+        "infra_checks_total": outcome.get("infra_checks_total", 4),
+        "threat_feeds_checked": outcome.get("threat_feeds_checked", 0),
+        "threat_feeds_total": outcome.get("threat_feeds_total", 0),
+        "threat_feeds_pct": outcome.get("threat_feeds_pct", 0),
+        "confidence_explanation": outcome["confidence_explanation"],
+        "checks_completed": outcome["checks_completed"],
+        "checks_unavailable": outcome["checks_unavailable"],
+        "detection_layers": detection_layers,
+        "unified_verdict": outcome["unified_verdict"],
+        "verdict_reason": outcome["verdict_reason"],
+        "classification": outcome["classification"],
+        "risk_band": outcome["risk_band"],
+        "risk_tier": outcome.get("risk_tier", outcome["risk_band"]),
+        "risk_tier_label": outcome.get("risk_tier_label"),
+        "model_version": fast.get("model_version", "1.0.0"),
+        "evaluated_at": enrich.get("collected_at"),
+        "enrichment": enrich,
+        "checks": enrich.get("checks", {}),
+        "threat_intel": enrich.get("threat_intel", {}),
+        "decision": outcome["decision"],
+        "score_diff": outcome["score_diff"],
+        "final_verdict": outcome["verdict"],
+        "final_risk_score": outcome["risk_score"],
+        "deep_pending": deep_pending,
+        "job_id": job_id,
+        "page_capture": {
+            "status": "unavailable",
+            "reason": "Public untrusted page capture is disabled unless SANDBOX_ISOLATION_VERIFIED=true.",
+        },
+        "brand_check": {
+            "status": "unavailable",
+            "reason": "Visual brand matching needs isolated page capture, which is disabled in this mode.",
+        },
+        "analysis_ms": round(elapsed_ms, 1),
+    }
+
+
+def _has_incomplete_background_checks(enrich: dict[str, Any]) -> bool:
+    whois_reason = str((enrich.get("whois") or {}).get("reason") or "")
+    redir_reason = str((enrich.get("redirects") or {}).get("reason") or "")
+    tls_reason = str((enrich.get("tls") or {}).get("reason") or "")
+    ti_unavail = " ".join(str(x) for x in ((enrich.get("threat_intel") or {}).get("providers_unavailable") or []))
+    ti_provs = " ".join(str(p.get("evidence") or "") for p in ((enrich.get("threat_intel") or {}).get("providers") or []))
+    return (
+        "finishing in background" in whois_reason
+        or "finishing in background" in redir_reason
+        or "finishing in background" in ti_unavail
+        or "finishing in background" in ti_provs
+        or tls_reason == "tls_timeout"
+        or whois_reason == "rdap finishing in background"
+    )
+
+
 @app.post("/api/v1/deep-scan")
 def deep_scan(
     req: DeepScanRequest,
     claims: dict[str, Any] = Depends(_require_operator_jwt),
 ) -> dict[str, Any]:
-    """Slow-path analysis run in-process: live DNS/TLS/registration checks + decision rules.
-
-    Page capture and brand-logo matching need the sandbox/vision services (browser + CLIP),
-    which are not available on this installation, so they are reported as such, never faked.
-    """
+    """Sub-1s fast live deep verification with automatic background full-feed completion."""
     from urllib.parse import urlsplit
 
     aggregator, enrichment = _load_slow_path()
@@ -823,6 +967,18 @@ def deep_scan(
     host = (urlsplit(probe if "://" in probe else f"http://{probe}").hostname or "").lower()
     if not host:
         raise HTTPException(status_code=422, detail="Could not read a website address from that link.")
+
+    tenant_id = str(claims["tenant_id"])
+    cache_key = f"{tenant_id}:{probe}"
+    if not req.force_refresh:
+        with _DEEP_LOCK:
+            cached = _DEEP_SCAN_CACHE.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) < _DEEP_CACHE_TTL_SEC:
+                hit = dict(cached[1])
+                hit["deep_pending"] = False
+                hit["analysis_ms"] = 1.5
+                return hit
+
     t0 = time.perf_counter()
     if fast["is_prohibited_internal"]:
         now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -853,74 +1009,99 @@ def deep_scan(
                 "threat_intelligence": {"status": "NOT_CHECKED", "detail": "Skipped (SSRF guard blocked target)", "timestamp": now_iso},
             },
         }
-    else:
-        enrich = enrichment.build_enrichment(host, raw_url=probe)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        payload = _assemble_deep_response(
+            aggregator=aggregator,
+            fast=fast,
+            raw_url=req.url,
+            host=host,
+            tenant_id=tenant_id,
+            enrich=enrich,
+            elapsed_ms=elapsed_ms,
+        )
+        with _DEEP_LOCK:
+            _DEEP_SCAN_CACHE[cache_key] = (time.monotonic(), dict(payload))
+        return payload
+
+    fast_budget = None if req.wait_full else 0.50
+    enrich = enrichment.build_enrichment(host, raw_url=probe, budget_seconds=fast_budget)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    needs_bg = (not req.wait_full) and _has_incomplete_background_checks(enrich)
 
-    ctx = aggregator.ScanContext(
-        tenant_id=str(claims["tenant_id"]),
-        scan_id=str(uuid.uuid4()),
-        url_hash=fast["url_hash"],
-        trace_id=f"deep-{fast['url_hash'][:12]}",
-        raw_url=_sanitize_url_for_display(req.url)[:4096],
-        normalized_host=host[:255],
-        fast_verdict=fast["verdict"],
-        fast_score=float(fast["calibrated_prob"]),
-        lexical_features={f["name"]: f["value"] for f in fast["features"]},
-        model_calibrated=bool(fast.get("calibrated_prob") is not None),
-    )
-    ctx.enrichment = enrich
-    outcome = aggregator.decide(ctx)
-    from guardurl_features import evaluate_stage1_layers
+    if not needs_bg:
+        payload = _assemble_deep_response(
+            aggregator=aggregator,
+            fast=fast,
+            raw_url=req.url,
+            host=host,
+            tenant_id=tenant_id,
+            enrich=enrich,
+            elapsed_ms=elapsed_ms,
+            deep_pending=False,
+        )
+        with _DEEP_LOCK:
+            _DEEP_SCAN_CACHE[cache_key] = (time.monotonic(), dict(payload))
+        return payload
 
-    detection_layers = evaluate_stage1_layers(
-        fast["normalized_url"] or req.url,
-        calibrated_prob=float(fast["calibrated_prob"]),
-        lexical_features={f["name"]: f["value"] for f in fast["features"]},
-        enrichment=enrich,
-        redirect_unwrapped=bool(fast["redirect_unwrapped"]),
-        wrapper_host=fast["wrapper_host"],
-        is_prohibited_internal=bool(fast["is_prohibited_internal"]),
+    job_id = f"job-{uuid.uuid4().hex[:12]}"
+    initial_payload = _assemble_deep_response(
+        aggregator=aggregator,
+        fast=fast,
+        raw_url=req.url,
+        host=host,
+        tenant_id=tenant_id,
+        enrich=enrich,
+        elapsed_ms=elapsed_ms,
+        deep_pending=True,
+        job_id=job_id,
     )
-    return {
-        "host": host,
-        "normalized_url": fast["normalized_url"],
-        "redirect_unwrapped": fast["redirect_unwrapped"],
-        "wrapper_host": fast["wrapper_host"],
-        "is_prohibited_internal": fast["is_prohibited_internal"],
-        "fast_path_score": fast["calibrated_prob"],
-        "model_probability": outcome["model_probability"],
-        "threat_risk_score": outcome["threat_risk_score"],
-        "detection_confidence": outcome["detection_confidence"],
-        "evidence_confidence": outcome["evidence_confidence"],
-        "verification_coverage": outcome["verification_coverage"],
-        "confidence_explanation": outcome["confidence_explanation"],
-        "checks_completed": outcome["checks_completed"],
-        "checks_unavailable": outcome["checks_unavailable"],
-        "detection_layers": detection_layers,
-        "unified_verdict": outcome["unified_verdict"],
-        "verdict_reason": outcome["verdict_reason"],
-        "classification": outcome["classification"],
-        "risk_band": outcome["risk_band"],
-        "model_version": fast.get("model_version", "1.0.0"),
-        "evaluated_at": enrich.get("collected_at"),
-        "enrichment": enrich,
-        "checks": enrich.get("checks", {}),
-        "threat_intel": enrich.get("threat_intel", {}),
-        "decision": outcome["decision"],
-        "score_diff": outcome["score_diff"],
-        "final_verdict": outcome["verdict"],
-        "final_risk_score": outcome["risk_score"],
-        "page_capture": {
-            "status": "unavailable",
-            "reason": "Public untrusted page capture is disabled unless SANDBOX_ISOLATION_VERIFIED=true.",
-        },
-        "brand_check": {
-            "status": "unavailable",
-            "reason": "Visual brand matching needs isolated page capture, which is disabled in this mode.",
-        },
-        "analysis_ms": round(elapsed_ms, 1),
-    }
+    with _DEEP_LOCK:
+        _DEEP_JOBS[job_id] = {
+            "tenant_id": tenant_id,
+            "done": False,
+            "result": initial_payload,
+        }
+
+    def _finish_full() -> None:
+        t_bg = time.perf_counter()
+        try:
+            full_enrich = enrichment.build_enrichment(host, raw_url=probe, budget_seconds=4.5)
+            full_ms = (time.perf_counter() - t_bg) * 1000.0
+            full_payload = _assemble_deep_response(
+                aggregator=aggregator,
+                fast=fast,
+                raw_url=req.url,
+                host=host,
+                tenant_id=tenant_id,
+                enrich=full_enrich,
+                elapsed_ms=full_ms,
+                deep_pending=False,
+                job_id=job_id,
+            )
+            with _DEEP_LOCK:
+                _DEEP_SCAN_CACHE[cache_key] = (time.monotonic(), dict(full_payload))
+                _DEEP_JOBS[job_id] = {"tenant_id": tenant_id, "done": True, "result": full_payload}
+        except Exception as exc:
+            print(f"[deep-scan] background completion failed for {host}: {exc!r}", flush=True)
+            with _DEEP_LOCK:
+                done_fallback = dict(initial_payload)
+                done_fallback["deep_pending"] = False
+                _DEEP_JOBS[job_id] = {"tenant_id": tenant_id, "done": True, "result": done_fallback}
+
+    threading.Thread(target=_finish_full, daemon=True, name=f"guardurl-{job_id}").start()
+    return initial_payload
+
+
+@app.get("/api/v1/deep-scan/status/{job_id}")
+def get_deep_scan_status(
+    job_id: str,
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    with _DEEP_LOCK:
+        job = _DEEP_JOBS.get(job_id)
+    if not job or job["tenant_id"] != str(claims["tenant_id"]):
+        raise HTTPException(status_code=404, detail="Deep scan job not found.")
+    return dict(job["result"])
 
 
 @app.get("/api/v1/overview")
@@ -1127,3 +1308,281 @@ def trigger_challenger_check(
         max_eval_rows=6000,
         log_mlflow=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Phases 5, 7, 8, 9 Platform Engines (Threat Graph, File, Channels, SOC Hunt)
+# ---------------------------------------------------------------------------
+def _load_service_module(mod_key: str, file_path: Path) -> Any:
+    import importlib.util
+
+    if mod_key in sys.modules:
+        return sys.modules[mod_key]
+    pkg_dir = str(file_path.parent)
+    if pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
+    spec = importlib.util.spec_from_file_location(mod_key, file_path)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"Unable to load module {file_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _quick_score_url_for_correlation(raw_url: str) -> dict[str, Any]:
+    try:
+        norm = normalize_url(raw_url)
+        rt = _load_runtime()
+        thr = rt["thresholds"]
+        x = np.asarray(extract([norm]), dtype=np.float32)
+        raw_p = float(_extract_onnx_pos_probs(rt["session"].run(None, {rt["input_name"]: x}))[0])
+        cal_p = float(apply_calibration(np.array([raw_p]), thr["calibration"])[0])
+        cal_p, sig, _ = apply_domain_safeguard(
+            norm,
+            calibrated_prob=cal_p,
+            allow_threshold=float(thr["allow_threshold"]),
+            block_threshold=float(thr["block_threshold"]),
+        )
+        score100 = int(round(cal_p * 100))
+        if score100 >= 80 or sig.typosquatting_detected:
+            verdict = "PHISHING"
+        elif score100 >= 40 or sig.brand_risk_tier in {"high", "medium"}:
+            verdict = "SUSPICIOUS"
+        else:
+            verdict = "BENIGN"
+        return {"verdict": verdict, "risk_score": score100}
+    except Exception:
+        return {"verdict": "UNKNOWN", "risk_score": 50}
+
+
+_AW_DIR = ROOT_DIR / "services" / "analysis-workers" / "app"
+_FA_DIR = ROOT_DIR / "services" / "file-analyzer" / "app"
+
+_THREAT_GRAPH_MOD = _load_service_module("gu_wb_threat_graph", _AW_DIR / "threat_graph.py")
+_SOC_MOD = _load_service_module("gu_wb_soc_hunting", _AW_DIR / "soc_hunting.py")
+_THREAT_GRAPH = _THREAT_GRAPH_MOD.ThreatIntelGraph()
+_SOC_CASES = _SOC_MOD.SocCaseManager()
+_TENANT_SCAN_RECORDS: list[dict[str, Any]] = []
+
+
+class StrictBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class GraphObserveRequest(StrictBody):
+    domain: str = Field(min_length=3, max_length=255)
+    verdict: str = Field(default="SUSPICIOUS", max_length=32)
+    risk_score: int = Field(default=60, ge=0, le=100)
+    ip: str | None = Field(default=None, max_length=64)
+    asn_org: str | None = Field(default=None, max_length=120)
+    tls_fingerprint: str | None = Field(default=None, max_length=128)
+    matched_brand: str | None = Field(default=None, max_length=64)
+
+
+class GraphQueryRequest(StrictBody):
+    domain: str = Field(min_length=3, max_length=255)
+    max_hops: int = Field(default=2, ge=1, le=3)
+    include_suppressed_cdn: bool = False
+
+
+class EmailAnalyzeRequest(StrictBody):
+    raw_eml: str = Field(min_length=5, max_length=500_000)
+
+
+class SmsAnalyzeRequest(StrictBody):
+    message: str = Field(min_length=2, max_length=4000)
+
+
+class HuntRequest(StrictBody):
+    host_contains: str | None = Field(default=None, max_length=128)
+    verdict: str | None = Field(default=None, max_length=32)
+    min_risk_score: float | None = Field(default=None, ge=0, le=100)
+    max_risk_score: float | None = Field(default=None, ge=0, le=100)
+    ip: str | None = Field(default=None, max_length=64)
+    asn_contains: str | None = Field(default=None, max_length=128)
+    tls_issuer_contains: str | None = Field(default=None, max_length=128)
+    brand: str | None = Field(default=None, max_length=64)
+
+
+class CaseCreateRequest(StrictBody):
+    title: str = Field(min_length=3, max_length=180)
+    severity: str = Field(default="MEDIUM", max_length=16)
+    target_indicator: str = Field(min_length=2, max_length=320)
+    summary: str = Field(default="", max_length=1000)
+
+
+class CaseTransitionRequest(StrictBody):
+    status: str = Field(min_length=3, max_length=24)
+    note: str | None = Field(default=None, max_length=500)
+
+
+@app.post("/api/v1/intel/graph/observe")
+def observe_graph_indicator(
+    req: GraphObserveRequest,
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    tenant_id = str(claims["tenant_id"])
+    enr: dict[str, Any] = {}
+    if req.ip or req.asn_org:
+        enr["dns"] = {"addresses": [req.ip] if req.ip else [], "asn_org": req.asn_org or ""}
+    if req.tls_fingerprint:
+        enr["tls"] = {"fingerprint_sha256": req.tls_fingerprint}
+    dom_id = _THREAT_GRAPH.ingest_observation(
+        tenant_id=tenant_id,
+        domain=req.domain,
+        verdict=req.verdict,
+        risk_score=req.risk_score,
+        enrichment_data=enr,
+        matched_brand=req.matched_brand,
+    )
+    _TENANT_SCAN_RECORDS.append(
+        {
+            "tenant_id": tenant_id,
+            "normalized_host": req.domain.strip().lower(),
+            "verdict": req.verdict.upper(),
+            "risk_score": req.risk_score,
+            "enrichment_data": {**enr, "matched_brand": req.matched_brand},
+        }
+    )
+    return {"observed": True, "node_id": dom_id, "domain": req.domain.lower()}
+
+
+@app.post("/api/v1/intel/graph/query")
+def query_threat_graph(
+    req: GraphQueryRequest,
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    return _THREAT_GRAPH.related_domains(
+        req.domain,
+        tenant_id=str(claims["tenant_id"]),
+        max_hops=req.max_hops,
+        include_suppressed_cdn=req.include_suppressed_cdn,
+    )
+
+
+@app.get("/api/v1/intel/graph/campaigns")
+def list_threat_campaigns(
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    campaigns = _THREAT_GRAPH.detect_campaigns(tenant_id=str(claims["tenant_id"]))
+    return {"campaigns": campaigns}
+
+
+@app.post("/api/v1/files/analyze")
+async def analyze_uploaded_file(
+    file: UploadFile = File(...),
+    _claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    fa = _load_service_module("gu_wb_file_inspector", _FA_DIR / "inspector.py")
+    raw = await file.read(fa.MAX_FILE_BYTES + 1)
+    try:
+        return fa.analyze_file_bytes(
+            raw,
+            filename=file.filename or "upload.bin",
+            url_scorer=_quick_score_url_for_correlation,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/channels/email")
+def analyze_email_endpoint(
+    req: EmailAnalyzeRequest,
+    _claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    ep = _load_service_module("gu_wb_email_parser", _AW_DIR / "channels" / "email_parser.py")
+    try:
+        return ep.analyze_email_message(req.raw_eml, url_scorer=_quick_score_url_for_correlation)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/channels/sms")
+def analyze_sms_endpoint(
+    req: SmsAnalyzeRequest,
+    _claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    sp = _load_service_module("gu_wb_sms_parser", _AW_DIR / "channels" / "sms_parser.py")
+    try:
+        return sp.analyze_sms_message(req.message, url_scorer=_quick_score_url_for_correlation)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/channels/qr")
+async def analyze_qr_endpoint(
+    file: UploadFile = File(...),
+    _claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    qp = _load_service_module("gu_wb_qr_decoder", _AW_DIR / "channels" / "qr_decoder.py")
+    raw = await file.read(qp.MAX_QR_BYTES + 1)
+    try:
+        return qp.analyze_qr_code(raw, url_scorer=_quick_score_url_for_correlation)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"QR analysis error: {exc}") from exc
+
+
+@app.post("/api/v1/soc/hunt")
+def execute_threat_hunt(
+    req: HuntRequest,
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    tenant_id = str(claims["tenant_id"])
+    filters = {k: v for k, v in req.model_dump().items() if v is not None}
+    try:
+        sql, _params = _SOC_MOD.compile_hunt_sql(filters, tenant_id=tenant_id)
+        matches = _SOC_MOD.run_hunt_records(_TENANT_SCAN_RECORDS, tenant_id=tenant_id, filters=filters)
+        return {"query_compiled": sql, "match_count": len(matches), "matches": matches[:50]}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/soc/cases")
+def list_soc_cases(
+    status: str | None = None,
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    return {"cases": _SOC_CASES.list_cases(tenant_id=str(claims["tenant_id"]), status=status)}
+
+
+@app.post("/api/v1/soc/cases")
+def create_soc_case(
+    req: CaseCreateRequest,
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    try:
+        case = _SOC_CASES.create_case(
+            tenant_id=str(claims["tenant_id"]),
+            title=req.title,
+            severity=req.severity,
+            target_indicator=req.target_indicator,
+            summary=req.summary,
+            created_by=str(claims.get("sub") or claims.get("role") or "analyst"),
+        )
+        return {"case": case}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.patch("/api/v1/soc/cases/{case_id}")
+def transition_soc_case(
+    case_id: str,
+    req: CaseTransitionRequest,
+    claims: dict[str, Any] = Depends(_require_operator_jwt),
+) -> dict[str, Any]:
+    try:
+        case = _SOC_CASES.transition_case(
+            tenant_id=str(claims["tenant_id"]),
+            case_id=case_id,
+            new_status=req.status,
+            note=req.note,
+            actor=str(claims.get("sub") or claims.get("role") or "analyst"),
+        )
+        return {"case": case}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

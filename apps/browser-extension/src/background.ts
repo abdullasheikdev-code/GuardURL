@@ -4,6 +4,7 @@ import {
   scanUrlWithGateway,
   shouldInspectUrl,
 } from "./scanner.js";
+import { assessDownloadSafety } from "./downloads.js";
 import { DEFAULT_SETTINGS, type ExtensionSettings, type ScanDecision } from "./types.js";
 
 const cache = new VerdictCache(120_000);
@@ -111,4 +112,26 @@ chrome.runtime.onMessage.addListener((rawMsg, sender, sendResponse) => {
   }
 
   return false;
+});
+
+chrome.downloads?.onCreated.addListener((item) => {
+  const srcUrl = item.finalUrl || item.url || "";
+  if (!shouldInspectUrl(srcUrl)) return;
+  void (async () => {
+    try {
+      const decision = await inspectUrl(srcUrl);
+      const assess = assessDownloadSafety(item.filename || "", srcUrl, decision);
+      if (assess.shouldBlock) {
+        await chrome.downloads.cancel(item.id);
+        await chrome.notifications.create({
+          type: "basic",
+          iconUrl: "icon128.png",
+          title: "GuardURL Blocked Dangerous Download",
+          message: assess.reason,
+        });
+      }
+    } catch {
+      // Fail-safe without crashing worker on gateway outage
+    }
+  })();
 });

@@ -95,7 +95,7 @@ jobs:
           pushd infra/k8s
           for svc in control-plane inference-service analysis-workers realtime-service copilot-service web-dashboard; do
             kubectl kustomize . >/dev/null
-            kustomize edit set image "ghcr.io/guardurl/${svc}:0.8.0=${ECR_REGISTRY}/guardurl/${svc}:${IMAGE_TAG}" || true
+            kustomize edit set image "ghcr.io/abdullasheikdev-code/guardurl/${svc}:0.8.0=${ECR_REGISTRY}/guardurl/${svc}:${IMAGE_TAG}" || true
           done
           popd
           kubectl apply -k infra/k8s

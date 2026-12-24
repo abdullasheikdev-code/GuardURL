@@ -14,6 +14,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import type { UnifiedVerdict } from "@/types/workbench";
+import { deriveConnectionType, getRiskTierMeta } from "@/lib/riskTiers";
 
 interface Signal {
   id: string;
@@ -29,9 +30,10 @@ interface Signal {
 }
 
 interface CheckEntry {
-  status: "PASSED" | "WARNING" | "DETECTED" | "FAILED" | "UNAVAILABLE" | "NOT_CHECKED";
+  status: "PASSED" | "PARTIAL" | "WARNING" | "DETECTED" | "FAILED" | "UNAVAILABLE" | "NOT_CHECKED";
   detail: string;
   timestamp: string;
+  error_kind?: string | null;
 }
 
 export interface DeepScanResponse {
@@ -46,9 +48,17 @@ export interface DeepScanResponse {
   detection_confidence?: number;
   evidence_confidence?: number;
   verification_coverage?: number;
+  infra_checks_completed?: number;
+  infra_checks_total?: number;
+  threat_feeds_checked?: number;
+  threat_feeds_total?: number;
+  threat_feeds_pct?: number;
+  deep_pending?: boolean;
+  job_id?: string | null;
   confidence_explanation?: string;
   checks_completed?: string[];
   checks_unavailable?: string[];
+  detection_layers?: Array<Record<string, unknown>>;
   unified_verdict?: UnifiedVerdict;
   verdict_reason?: string;
   classification?: string;
@@ -60,6 +70,7 @@ export interface DeepScanResponse {
     providers?: Array<{ provider: string; status: string; evidence: string }>;
     providers_checked?: string[];
     providers_unavailable?: string[];
+    optional_unconfigured?: string[];
     confirmed_malicious?: boolean;
   };
   score_diff?: {
@@ -92,6 +103,7 @@ export interface DeepScanResponse {
       verify_error?: string;
       protocol?: string;
       reason?: string;
+      error_kind?: string;
     };
     whois: {
       status: string;
@@ -165,6 +177,7 @@ const SEVERITY_STYLE: Record<Signal["severity"], { label: string; chip: string }
 
 const CHECK_BADGE: Record<CheckEntry["status"], string> = {
   PASSED: "bg-emerald-100 text-emerald-800",
+  PARTIAL: "bg-amber-100 text-amber-900",
   WARNING: "bg-amber-100 text-amber-900",
   DETECTED: "bg-rose-100 text-rose-800",
   FAILED: "bg-rose-50 text-rose-700",
@@ -211,7 +224,7 @@ export function DeepAnalysisPanel({
   const [data, setData] = useState<DeepScanResponse | null>(null);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
 
-  const run = useCallback(async () => {
+  const run = useCallback(async (forceRefresh = false) => {
     setState("running");
     onStatusChange?.(true);
     setErrorDetail(null);
@@ -223,7 +236,7 @@ export function DeepAnalysisPanel({
       const res = await fetch("/api/v1/deep-scan", {
         method: "POST",
         headers,
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url, force_refresh: forceRefresh }),
       });
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -253,9 +266,47 @@ export function DeepAnalysisPanel({
 
   useEffect(() => {
     if (autoRun && accessToken && state === "idle") {
-      void run();
+      void run(false);
     }
   }, [autoRun, accessToken, run, state]);
+
+  useEffect(() => {
+    if (!data?.deep_pending || !data?.job_id) return;
+    let active = true;
+    const jobId = data.job_id;
+    let attempts = 0;
+
+    const poll = async () => {
+      if (!active || attempts >= 10) return;
+      attempts += 1;
+      try {
+        const headers: Record<string, string> = {};
+        if (accessToken) {
+          headers.Authorization = `Bearer ${accessToken}`;
+        }
+        const res = await fetch(`/api/v1/deep-scan/status/${encodeURIComponent(jobId)}`, {
+          headers,
+        });
+        if (res.ok && active) {
+          const updated = (await res.json()) as DeepScanResponse;
+          setData(updated);
+          onAnalysisComplete?.(updated);
+          if (!updated.deep_pending) return;
+        }
+      } catch {
+        // Retain fast <1s probe evidence cleanly
+      }
+      if (active && attempts < 10) {
+        setTimeout(() => void poll(), 900);
+      }
+    };
+
+    const timer = setTimeout(() => void poll(), 850);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [accessToken, data?.deep_pending, data?.job_id, onAnalysisComplete]);
 
   const unified = data ? resolveUnifiedFromLegacy(data) : null;
   const copy = unified ? UNIFIED_COPY[unified] : null;
@@ -285,7 +336,7 @@ export function DeepAnalysisPanel({
         </div>
         <button
           type="button"
-          onClick={() => void run()}
+          onClick={() => void run(state === "done")}
           disabled={state === "running"}
           className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0a3a28] px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-[#062116] disabled:opacity-60"
         >
@@ -315,9 +366,23 @@ export function DeepAnalysisPanel({
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-base font-extrabold">{copy.title}</span>
-                {data.classification && (
-                  <span className="rounded-md bg-white/80 px-2 py-0.5 font-mono text-[11px] font-bold">
-                    {data.classification}
+                {(() => {
+                  const tierMeta = getRiskTierMeta(threatScore100, {
+                    unifiedVerdict: data.unified_verdict,
+                  });
+                  const badgeCode =
+                    data.classification === "INSUFFICIENT_EVIDENCE"
+                      ? "INSUFFICIENT_EVIDENCE"
+                      : tierMeta.code;
+                  return (
+                    <span className="rounded-md bg-white/85 px-2 py-0.5 font-mono text-[11px] font-bold">
+                      {tierMeta.label} · {badgeCode}
+                    </span>
+                  );
+                })()}
+                {data.deep_pending && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-slate-900/10 px-2 py-0.5 text-[11px] font-semibold">
+                    <Loader2 className="h-3 w-3 animate-spin" /> Finalizing external feeds…
                   </span>
                 )}
               </div>
@@ -347,6 +412,14 @@ export function DeepAnalysisPanel({
                 <span className="text-base font-extrabold">
                   {coverage100 !== null ? `${String(coverage100)}%` : "N/A"}
                 </span>
+                {typeof data.infra_checks_completed === "number" &&
+                  typeof data.threat_feeds_checked === "number" && (
+                    <div className="text-[10px] font-medium opacity-80">
+                      Infra {String(data.infra_checks_completed)}/{String(data.infra_checks_total ?? 4)} · Feeds{" "}
+                      {String(data.threat_feeds_checked)}/{String(data.threat_feeds_total ?? 6)} (
+                      {String(data.threat_feeds_pct ?? 0)}%)
+                    </div>
+                  )}
               </div>
             </div>
           </div>
@@ -393,20 +466,16 @@ export function DeepAnalysisPanel({
                 TLS certificate
               </div>
               <div className="font-extrabold text-[#062116]">
-                {tls.status === "skipped"
-                  ? "Not Checked"
-                  : tls.status !== "ok"
-                    ? "Unavailable / Failed"
-                    : tls.verified
-                      ? "Valid & Trusted"
-                      : "Untrusted / Invalid"}
+                {deriveConnectionType(data.normalized_url ?? url, tls).label}
               </div>
               <div className="mt-0.5 break-words text-xs text-slate-500">
-                {tls.status !== "ok"
-                  ? (tls.reason ?? "Could not complete a trusted HTTPS handshake.")
-                  : tls.verified
+                {tls.status === "ok"
+                  ? tls.verified
                     ? `Issued by ${tls.issuer ?? "recognised CA"} · ${String(tls.days_remaining ?? 0)}d left${tls.protocol ? ` · ${tls.protocol}` : ""}`
-                    : (tls.verify_error ?? "Certificate validation failed.")}
+                    : (tls.verify_error ?? "Certificate validation failed.")
+                  : tls.error_kind === "timeout" || tls.error_kind === "connection_reset" || tls.error_kind === "network_unreachable"
+                    ? `Port 443 probe ${tls.error_kind.replace("_", " ")} (${tls.reason ?? "network"}) — may reflect an ISP/firewall block rather than lack of HTTPS.`
+                    : (tls.reason ?? "Could not complete a trusted HTTPS handshake.")}
               </div>
             </div>
             <div className="min-w-0 rounded-2xl border border-slate-200 bg-white p-4">
@@ -536,7 +605,12 @@ export function DeepAnalysisPanel({
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
               <span>
                 Active threat feeds checked: {checkedSources.length > 0 ? checkedSources.join(", ") : "none active"}.{" "}
-                Unconfigured / unavailable: {unavailableSources.length > 0 ? unavailableSources.join(", ") : "none"}.
+                {unavailableSources.length > 0
+                  ? `Unavailable / failed: ${unavailableSources.join(", ")}. `
+                  : ""}
+                {(data.threat_intel?.optional_unconfigured?.length ?? 0) > 0
+                  ? `Optional BYO-key feeds not configured: ${data.threat_intel?.optional_unconfigured?.join(", ")}.`
+                  : ""}
               </span>
             </div>
             <div className="pl-6 text-[11px] text-slate-500">

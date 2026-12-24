@@ -587,6 +587,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "unified_verdict": unified["unified_verdict"],
             "verdict_reason": unified["verdict_reason"],
             "threat_risk_score": unified["threat_risk_score"],
+            "risk_tier": unified["risk_tier"],
+            "risk_tier_label": unified["risk_tier_label"],
             "evidence_confidence": unified["evidence_confidence"],
             "verification_coverage": unified["verification_coverage"],
             "confidence_explanation": unified["confidence_explanation"],

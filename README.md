@@ -1,39 +1,57 @@
 # GuardURL
 
-GuardURL is a multi-tenant, real-time phishing and malicious URL detection platform designed for browser-level prevention and Security Operations Center (SOC) triage. Incoming URLs are evaluated on a sub-40ms end-to-end control-plane budget using a fast path backed by RedisBloom (`bf:known_bad_urls`), Redis verdict caching, vectorized lexical feature extraction, and LightGBM running on ONNX Runtime (`<25ms` p99 at `inference-service`).
+> **Official Repository:** [`https://github.com/abdullasheikdev-code/GuardURL`](https://github.com/abdullasheikdev-code/GuardURL) (`abdullasheikdev-code`)
 
-When a URL hits a cache miss or lands in an uncertain confidence band (`0.30–0.70`), GuardURL dispatches it asynchronously over Apache Kafka (KRaft) to a slow path that performs WHOIS/TLS/DNS enrichment and SHAP attribution (`analysis-workers`), isolated Playwright DOM and screenshot capture (`sandbox-service` -> MinIO), and CLIP ViT-B/32 visual brand matching against `pgvector` (`vision-service`). Final verdicts are persisted to PostgreSQL 17, streamed per tenant via `realtime-service` to the Next.js SOC dashboard and Manifest V3 browser extension, and paired with analyst feedback, MLflow retraining, Evidently drift monitoring, and an advisory `copilot-service` RAG assistant.
+GuardURL is a multi-tenant, real-time phishing, brand-impersonation, and malicious URL threat-intelligence platform designed for pre-click browser prevention and enterprise Security Operations Center (SOC) triage. Incoming URLs are evaluated on a sub-40ms end-to-end control-plane budget using a fast path backed by RedisBloom (`bf:known_bad_urls`), Redis verdict caching, vectorized lexical feature extraction (`ml/features`), domain-component safeguards, and calibrated LightGBM on ONNX Runtime (`<25ms` p99 at `inference-service`).
 
-## Architecture Summary
+When a URL hits a cache miss or enters **Live Deep Verification** (`POST /api/v1/deep-scan`), GuardURL performs SSRF-pinned DNS resolution (multi-source OS DNS + UDP + persistent keep-alive DoH), pinned TLS certificate validation, direct authoritative RDAP / WHOIS registration lookup, hop-by-hop redirect + passive HTTP security inspection, and 6 zero-key active threat-intelligence feeds (`openphish`, `phishing_db`, `spamhaus_dbl`, `cert_transparency`, `otx_alienvault`, `phishstats`) plus `abuse.ch` Feodo C2 IP correlation and optional keyed providers (`urlhaus`, `phishtank`, `google_safe_browsing`, `virustotal`). Initial Deep Verification delivers in `< 1s` with non-blocking background completion.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the authoritative system blueprint.
+Verdicts flow into PostgreSQL 17 (with tenant RLS policies across `threat_graph`, `file_intelligence`, and `soc_cases`), stream per-tenant over `realtime-service` (Socket.IO + SSE) to the corporate Next.js SOC Dashboard (**Incoming Link Verdicts**, **Why GuardURL Made This Decision** forensic dossier, **Threat Hub**, **Analytics**, **Bulk Audit**, and **AI Copilot**), and power the Manifest V3 Browser Extension.
 
-- **Fast Path (sync):** Client -> `control-plane` (Spring Boot 3: JWT/OAuth2, SHA-256 API keys, Redis sliding-window rate limits, RBAC) -> `inference-service` (RedisBloom -> Redis `verdict:{sha256(url)}` -> lexical features + LightGBM/ONNX).
-- **Slow Path (async via Kafka KRaft + JSON Schema):** `url.scan.requested` -> `analysis-workers` (WHOIS/TLS/DNS/SHAP) -> `url.enrichment.completed` -> `sandbox-service` (Playwright -> MinIO) -> `url.sandbox.completed` -> `vision-service` (CLIP ViT-B/32 vs pgvector) -> `url.verdict.final` -> `realtime-service` (Socket.IO per-tenant rooms) + Postgres writer.
-- **Data Layer:** PostgreSQL 17 (JSONB + GIN, partitioned `scan_reports`, `pgvector` HNSW), Redis Stack (cache, rate limits, RedisBloom), MinIO, Apache Kafka (KRaft).
-- **Feedback & Copilot:** Analyst labels (`feedback_labels`, `feedback.labels`) feed MLflow retraining, Evidently drift checks, ONNX hot-reload, and advisory RAG via `copilot-service`.
+---
 
-## Repository Map
+## Architecture & Repository Map
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DEPLOY_AWS.md](docs/DEPLOY_AWS.md), and [infra/terraform/README.md](infra/terraform/README.md).
 
 | Path | Purpose | Tech Stack | Owner Phase |
 | --- | --- | --- | --- |
-| [`apps/web-dashboard`](apps/web-dashboard/README.md) | SOC UI (live feed, SHAP breakdown) | Next.js (App Router), TS, Tailwind | Phase 6 |
-| [`apps/browser-extension`](apps/browser-extension/README.md) | Pre-click URL interception | Manifest V3, TypeScript | Phase 6 |
-| [`services/control-plane`](services/control-plane/README.md) | Auth, RBAC, API keys, rate limiting, routing | Java, Spring Boot 3 | Phase 4 |
-| [`services/inference-service`](services/inference-service/README.md) | Fast-path `<25ms` ONNX scoring & Redis/Bloom | Python, FastAPI, ONNX Runtime | Phase 3 |
-| [`services/analysis-workers`](services/analysis-workers/README.md) | WHOIS/TLS/DNS, SHAP, Postgres writer | Python, Kafka consumers | Phase 5 |
-| [`services/sandbox-service`](services/sandbox-service/README.md) | Isolated DOM & screenshot capture to MinIO | Playwright | Phase 5 |
-| [`services/vision-service`](services/vision-service/README.md) | CLIP brand impersonation matching | Python, PyTorch, FastAPI | Phase 5 |
-| [`services/realtime-service`](services/realtime-service/README.md) | Per-tenant WebSocket/SSE verdict fan-out | Node.js, Express, Socket.IO | Phase 6 |
-| [`services/copilot-service`](services/copilot-service/README.md) | Advisory RAG analyst assistant | Python, FastAPI, LangGraph, pgvector | Phase 7 |
-| [`ml/`](ml/README.md) | Data, lexical features, models, training, ONNX export, monitoring | Python, LightGBM, PyTorch, MLflow, Evidently | Phases 2 & 7 |
-| [`libs/schemas`](libs/schemas/README.md) | JSON Schema / Pydantic / TS event contracts | JSON Schema, Pydantic v2, TS | Phase 1 |
-| [`infra/`](infra) | Docker Compose init scripts, K8s/KEDA, OTel configs | Docker, PostgreSQL, Kafka, Helm | Phases 1 & 8 |
-| [`scripts/`](scripts/seed.py) | Operational scripts (idempotent demo seed) | Python | Phase 1+ |
-| [`tests/`](tests) | Schema parity, Compose integration, k6 & E2E suites | pytest, k6 | Phases 1, 3 & 8 |
-| [`docs/`](docs/ARCHITECTURE.md) | Architecture blueprint, ADRs, conventions, threat model | Markdown | Phases 0 & 8 |
-| [`.github/workflows/`](.github/workflows) | CI lint, schema parity tests, secrets scan | GitHub Actions | Phase 0+ |
-| [`docker-compose.yml`](docker-compose.yml) | Local Postgres+pgvector, Redis Stack, Kafka KRaft, MinIO | Docker Compose | Phase 1 |
+| [`apps/web-dashboard`](apps/web-dashboard/README.md) | Corporate SOC UI (Scanner, Live Threat Feed, Threat Hub, Copilot, Bulk Audit, Governance) | Next.js 15, TS, Tailwind | Phases 6 & 9 |
+| [`apps/browser-extension`](apps/browser-extension/README.md) | Pre-click URL, download & channel interception | Manifest V3, TypeScript | Phases 6 & 9 |
+| [`services/control-plane`](services/control-plane/README.md) | Auth, OAuth2/OIDC, RBAC, API keys, rate limiting, routing | Java 21, Spring Boot 3 | Phase 4 |
+| [`services/inference-service`](services/inference-service/README.md) | Fast-path `<25ms` ONNX scoring, redirect unwrapping & Redis/Bloom | Python, FastAPI, ONNX Runtime | Phase 3 |
+| [`services/analysis-workers`](services/analysis-workers/README.md) | SSRF-pinned DNS/TLS/RDAP/redirect/TI probes, Threat Graph, SOC Hunting, Risk Aggregator | Python, Kafka consumers | Phase 5 |
+| [`services/file-analyzer`](services/file-analyzer/README.md) | PDF, Office macro, EICAR & PE static attachment intelligence | Python, pypdf, oletools, pefile | Stage 8 |
+| [`services/sandbox-service`](services/sandbox-service/README.md) | Isolated Playwright DOM, form-action & screenshot inspection | Python, Playwright | Phase 5 |
+| [`services/vision-service`](services/vision-service/README.md) | CLIP visual brand matching & OCR prompt-injection sanitizer | Python, PyTorch, OpenCV, FastAPI | Phase 5 |
+| [`services/realtime-service`](services/realtime-service/README.md) | Per-tenant WebSocket/SSE verdict stream (`url.verdict.final`) | Node.js, Express, Socket.IO | Phase 6 |
+| [`services/copilot-service`](services/copilot-service/README.md) | Evidence-grounded RAG Security Copilot | Python, FastAPI, LangGraph | Phase 7 |
+| [`scripts/`](scripts/workbench_api.py) | Unified ML Workbench API (`:8000`) & seeding (`seed.py`) | Python, FastAPI, SHAP, MLflow | Phases 2–9 |
+| [`ml/`](ml/README.md) | Lexical feature library, ONNX export, ensemble models, drift monitor & Benchmark Lab | Python, LightGBM, PyTorch, MLflow | Phases 2 & 7 |
+| [`libs/schemas`](libs/schemas/README.md) | Strict JSON Schema / Pydantic / TS contracts | JSON Schema, Pydantic v2, TS | Phase 1 |
+| [`infra/`](infra) | Dockerfiles, PostgreSQL migrations (`002`–`004`), Terraform AWS stack, K8s/KEDA, OTel | Docker, Terraform, K8s, Grafana | Phases 1 & 8 |
+| [`tests/`](tests) | Schema parity, ML, inference, slowpath security/SSRF, copilot & E2E suites | pytest, node:test, k6 | Phases 1–9 |
+| [`.github/workflows/`](.github/workflows) | CI lint/test parity, dependency audit & ECR/EKS deploy workflow | GitHub Actions | Phase 0+ |
+| [`docker-compose.prod.yml`](docker-compose.prod.yml) | Full-stack production Compose overlay (`127.0.0.1` loopback + internal DNS) | Docker Compose | Phase 8 |
+
+---
+
+## Full-Stack Production Deployment
+
+### Option 1: Docker Compose Production Stack (Single-Host / EC2)
+
+```bash
+git clone https://github.com/abdullasheikdev-code/GuardURL.git
+cd GuardURL
+cp .env.example .env
+# Edit .env with strong POSTGRES_PASSWORD, POSTGRES_APP_PASSWORD, REDIS_PASSWORD, MINIO_SECRET_KEY, and 32B+ JWT_SECRET
+
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+```
+
+### Option 2: AWS Provisioning (Terraform + S3 + ECR/EKS)
+
+Full cloud provisioning is documented in [docs/DEPLOY_AWS.md](docs/DEPLOY_AWS.md) and [infra/terraform/README.md](infra/terraform/README.md).
 
 ## Quickstart
 

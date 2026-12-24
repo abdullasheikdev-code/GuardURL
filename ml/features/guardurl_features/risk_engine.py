@@ -19,6 +19,21 @@ UnifiedVerdict = Literal[
 DEFAULT_SUSPICIOUS_SCORE_100 = 40
 DEFAULT_HIGH_RISK_SCORE_100 = 60
 DEFAULT_BLOCK_SCORE_100 = 80
+_TRANSIENT_NETWORK_ERRORS = frozenset({"timeout", "connection_reset", "network_unreachable"})
+
+
+def classify_risk_tier(score_100: int) -> dict[str, str]:
+    """Canonical 0-100 risk tier table shared across fast path, deep analysis, and UI cards."""
+    s = max(0, min(100, int(score_100)))
+    if s <= 19:
+        return {"risk_tier": "LOW_RISK", "risk_tier_label": "Low Risk"}
+    if s <= 39:
+        return {"risk_tier": "MODERATE_RISK", "risk_tier_label": "Moderate Risk"}
+    if s <= 59:
+        return {"risk_tier": "SUSPICIOUS", "risk_tier_label": "Suspicious"}
+    if s <= 79:
+        return {"risk_tier": "HIGH_RISK", "risk_tier_label": "High Risk"}
+    return {"risk_tier": "CRITICAL_RISK", "risk_tier_label": "Critical Risk"}
 
 
 def normalize_unified_verdict(
@@ -74,6 +89,13 @@ def normalize_unified_verdict(
     checks_completed: list[str] = []
     checks_unavailable: list[str] = []
 
+    infra_checks_total = 4
+    infra_checks_completed = 0
+    total_ti = len(providers_checked) + len(providers_unavailable)
+    threat_feeds_total = total_ti if total_ti > 0 else 6
+    threat_feeds_checked = len(providers_checked)
+    threat_feeds_pct = round(100 * threat_feeds_checked / threat_feeds_total) if threat_feeds_total > 0 else 0
+
     if stage == "FAST_PATH":
         checks_completed.append("lexical_ml" if calibrated_prob is not None else "url_structure")
         if bloom_hit:
@@ -94,51 +116,69 @@ def normalize_unified_verdict(
             75 if trusted_root_https else (65 if threat_risk_score >= 70 else 28)
         )
     else:
-        cov_points = 10 if calibrated_prob is not None else 0
-        # 1. DNS (20 pts)
+        lex_done = 1.0 if calibrated_prob is not None else 0.0
+        infra_units = 0.0
+
+        # 1. DNS (1 unit)
         if dns_status in {"PASSED", "DETECTED", "FAILED"}:
             checks_completed.append("dns")
-            cov_points += 20
+            infra_units += 1.0
+            infra_checks_completed += 1
         else:
             checks_unavailable.append(f"dns ({dns_status.lower()})")
 
-        # 2. TLS (20 pts)
-        if tls_status in {"PASSED", "DETECTED", "FAILED"}:
+        # 2. TLS (1 unit when verified/detected; 0.7 when refused; 0 when timed out / network reset)
+        tls_error_kind = str(tls_info.get("error_kind") or "").lower()
+        tls_network_blocked = tls_status == "FAILED" and tls_error_kind in _TRANSIENT_NETWORK_ERRORS
+        if tls_status in {"PASSED", "DETECTED"}:
             checks_completed.append("tls")
-            cov_points += 20
+            infra_units += 1.0
+            infra_checks_completed += 1
+        elif tls_status == "FAILED" and not tls_network_blocked:
+            checks_completed.append("tls")
+            infra_units += 0.7
+            infra_checks_completed += 1
         else:
-            checks_unavailable.append(f"tls ({tls_status.lower()})")
+            checks_unavailable.append(f"tls ({tls_error_kind or tls_status.lower()})")
 
-        # 3. Domain registration / RDAP (15 pts)
+        # 3. Domain registration / RDAP (1 unit)
         if reg_status in {"PASSED", "WARNING", "DETECTED"}:
             checks_completed.append("domain_registration")
-            cov_points += 15
+            infra_units += 1.0
+            infra_checks_completed += 1
         else:
             checks_unavailable.append(f"domain_registration ({reg_status.lower()})")
 
-        # 4. Redirect chain (15 pts)
+        # 4. Redirect chain (1 unit)
         if redir_status in {"PASSED", "WARNING", "DETECTED"}:
             checks_completed.append("redirect_chain")
-            cov_points += 15
+            infra_units += 1.0
+            infra_checks_completed += 1
         else:
             checks_unavailable.append(f"redirect_chain ({redir_status.lower()})")
 
-        # 5. Threat intelligence (20 pts weighted by active vs unconfigured feeds)
-        total_ti = len(providers_checked) + len(providers_unavailable)
+        # 5. Threat intelligence: each individual feed counts equally in the denominator
+        # so unconfigured/unavailable feeds reduce coverage proportionally instead of hiding behind 83%.
+        ti_denom = total_ti if total_ti > 0 else 1
+        ti_units = 0.0
         if intel_status in {"PASSED", "DETECTED", "PARTIAL"} and providers_checked:
             checks_completed.append(f"threat_intelligence ({', '.join(providers_checked)})")
-            if total_ti > 0:
-                cov_points += max(8, round(20 * (len(providers_checked) / total_ti)))
-            else:
-                cov_points += 12
+            ti_units = float(len(providers_checked))
         else:
             checks_unavailable.append(f"threat_intelligence ({intel_status.lower()})")
 
         if providers_unavailable:
             checks_unavailable.extend(providers_unavailable)
 
-        verification_coverage = max(0, min(100, cov_points))
-        evidence_confidence = verification_coverage
+        total_units = 1.0 + float(infra_checks_total) + float(ti_denom)
+        done_units = lex_done + infra_units + ti_units
+        verification_coverage = max(0, min(100, round(100.0 * done_units / total_units)))
+        confidence_factor = 1.0
+        if intel_status == "PARTIAL":
+            confidence_factor *= 0.85
+        if tls_network_blocked or redir_status in {"UNAVAILABLE", "FAILED"}:
+            confidence_factor *= 0.90
+        evidence_confidence = max(0, min(100, round(verification_coverage * confidence_factor)))
 
     # Rule adjustments & critical findings inspection
     critical_or_high_threat = any(
@@ -147,11 +187,16 @@ def normalize_unified_verdict(
         and str(f.get("signal_id") or f.get("id") or "") not in {"domain_very_new", "domain_new"}
         for f in finding_list
     )
+    tls_error_kind_check = str(tls_info.get("error_kind") or "").lower()
+    tls_confirmed_defect = (
+        tls_status == "DETECTED"
+        or (tls_status == "FAILED" and tls_error_kind_check not in _TRANSIENT_NETWORK_ERRORS)
+    )
     tls_problem = any(
         str(f.get("signal_id") or f.get("id") or "")
-        in {"tls_untrusted", "tls_expired", "tls_hostname_mismatch", "no_https"}
+        in {"tls_untrusted", "tls_expired", "tls_hostname_mismatch", "no_https", "tls_handshake_error"}
         for f in finding_list
-    ) or (tls_status in {"DETECTED", "FAILED"})
+    ) or tls_confirmed_defect
     redirect_private = any(
         str(f.get("signal_id") or f.get("id") or "") == "redirect_to_untrusted"
         for f in finding_list
@@ -213,11 +258,6 @@ def normalize_unified_verdict(
         or redirect_cross
         or brand_risk_tier in {"high", "medium"}
         or critical_or_high_threat
-        or (
-            stage == "FAST_PATH"
-            and calibrated_prob is not None
-            and calibrated_prob >= allow_threshold
-        )
     ):
         unified = "SUSPICIOUS"
         if tls_problem and score < DEFAULT_SUSPICIOUS_SCORE_100:
@@ -276,21 +316,37 @@ def normalize_unified_verdict(
                 "Missing or unavailable checks are never treated as proof of safety."
             )
 
+    breakdown_prefix = (
+        f"Infrastructure Checks: {infra_checks_completed}/{infra_checks_total} · "
+        f"Threat Feeds: {threat_feeds_checked}/{threat_feeds_total} ({threat_feeds_pct}%). "
+        if stage == "DEEP_ANALYSIS"
+        else ""
+    )
     if checks_unavailable:
         confidence_explanation = (
-            f"Evidence confidence is {evidence_confidence}% and check coverage is {verification_coverage}%. "
+            f"{breakdown_prefix}"
+            f"Overall Check Coverage is {verification_coverage}% and Evidence Confidence is {evidence_confidence}%. "
             f"Unavailable / not checked: {'; '.join(checks_unavailable[:5])}."
         )
     else:
         confidence_explanation = (
+            f"{breakdown_prefix}"
             f"Evidence confidence is {evidence_confidence}% with {verification_coverage}% live check coverage across all probes."
         )
 
+    tier_meta = classify_risk_tier(score)
     return {
         "unified_verdict": unified,
         "threat_risk_score": score,
+        "risk_tier": tier_meta["risk_tier"],
+        "risk_tier_label": tier_meta["risk_tier_label"],
         "evidence_confidence": evidence_confidence,
         "verification_coverage": verification_coverage,
+        "infra_checks_completed": infra_checks_completed,
+        "infra_checks_total": infra_checks_total,
+        "threat_feeds_checked": threat_feeds_checked,
+        "threat_feeds_total": threat_feeds_total,
+        "threat_feeds_pct": threat_feeds_pct,
         "confidence_explanation": confidence_explanation,
         "verdict_reason": reason,
         "checks_completed": checks_completed,

@@ -10,6 +10,7 @@ import {
   Files,
   KeyRound,
   Lock,
+  Network,
   Radio,
   ScanSearch,
   ShieldAlert,
@@ -17,7 +18,7 @@ import {
 import { BrandLogo } from "@/components/BrandLogo";
 import type { AuthSessionResponse } from "@/types/workbench";
 
-export type ActiveTab = "scanner" | "live" | "copilot" | "governance" | "observatory" | "infra";
+export type ActiveTab = "scanner" | "live" | "copilot" | "intel" | "governance" | "observatory" | "infra";
 
 interface NavbarProps {
   activeTab: ActiveTab | "batch" | "trust";
@@ -32,6 +33,7 @@ const HOME_TABS: Array<{ id: ActiveTab; label: string; icon: LucideIcon }> = [
   { id: "scanner", label: "Scanner", icon: ScanSearch },
   { id: "live", label: "Live Feed", icon: Radio },
   { id: "copilot", label: "AI Copilot", icon: Bot },
+  { id: "intel", label: "Threat Hub", icon: Network },
   { id: "governance", label: "Plans & Keys", icon: Building2 },
   { id: "observatory", label: "Analytics", icon: BarChart3 },
   { id: "infra", label: "Health", icon: Activity },

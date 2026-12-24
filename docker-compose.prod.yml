@@ -159,15 +159,28 @@ services:
       dockerfile: infra/docker/workbench-api.Dockerfile
     container_name: guardurl-workbench-api
     restart: unless-stopped
+    depends_on:
+      postgres-init:
+        condition: service_completed_successfully
+      redis-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
     environment:
       GUARDURL_ENV: production
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required in .env}
+      INFERENCE_ALLOW_DEMO_AUTH: ${INFERENCE_ALLOW_DEMO_AUTH:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:3000}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in .env}
       REDIS_HOST: redis
-      REDIS_PORT: "6380"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required in .env}
       KAFKA_HOST: kafka
-      KAFKA_PORT: "9092"
+      KAFKA_PORT: "29092"
       MINIO_HOST: minio
       MINIO_API_PORT: "9000"
     ports:
@@ -190,7 +203,14 @@ services:
         condition: service_healthy
       inference-service:
         condition: service_healthy
+      workbench-api:
+        condition: service_healthy
     environment:
       NODE_ENV: production
+      GUARDURL_WORKBENCH_API_URL: http://workbench-api:8000
+      GUARDURL_INFERENCE_API_URL: http://inference-service:8001
+      GUARDURL_CONTROL_PLANE_URL: http://control-plane:8085
+      GUARDURL_REALTIME_URL: http://realtime-service:8090
+      GUARDURL_COPILOT_URL: http://copilot-service:8095
     ports:
       - "${WEB_BIND_HOST:-127.0.0.1}:${WEB_PORT:-3000}:3000"

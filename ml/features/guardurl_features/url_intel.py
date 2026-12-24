@@ -18,6 +18,8 @@ _CONFIG_PATH = Path(__file__).resolve().with_name("brands.json")
 _TRANCO_ROOTS_PATH = Path(__file__).resolve().with_name("tranco_trusted_roots.txt.gz")
 _PORT_SUFFIX_RE = re.compile(r":(\d{1,6})$")
 _MAX_SCAN_LEN = 4096
+# Explicit adult/NSFW or high-risk special TLDs never eligible for trusted-platform allowances
+_UNTRUSTED_CATEGORY_TLDS = frozenset({"porn", "xxx", "sex", "adult", "cam", "webcam", "tube"})
 
 # Strictly offline PSL extractor (no HTTP requests at runtime)
 _TLD_EXTRACT = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
@@ -294,13 +296,18 @@ def is_trusted_root_domain(
 def is_reputable_root_domain(
     registered_domain: str, sld: str = "", suffix: str = "", host: str = ""
 ) -> bool:
-    """True when domain is an official platform root OR a verified Top-50K non-PaaS, non-abused domain."""
+    """True for explicit official platform roots or non-adult/non-abused Tranco Top-50K hosts."""
     reg = registered_domain.strip().rstrip(".").lower()
     h = (host or reg).strip().rstrip(".").lower()
     if not reg or _is_shared_or_shortener(h, reg):
         return False
     if is_trusted_root_domain(reg, sld, suffix, h):
         return True
+    ext_suffix = suffix or _TLD_EXTRACT(reg).suffix.lower()
+    top_tld = ext_suffix.split(".")[-1] if ext_suffix else ""
+    cfg = _load_intel_config()
+    if top_tld in _UNTRUSTED_CATEGORY_TLDS or top_tld in cfg["abused_tlds"]:
+        return False
     return reg in _load_reputable_roots()
 
 
@@ -465,14 +472,15 @@ def analyze_url_threat_signals(
         is_abused_tld or _is_shared_or_shortener(comp.host, comp.registered_domain) or storefront_kw_hits > 0 or suspicious_host_path_hits > 0 or sub_hits > 0 or bool(retail_hits)
     )
 
-    # Tranco reputable domain stays trusted only if free of subdomain/domain impersonation or phishing paths
-    trusted_root = official_trusted or (
-        reputable_domain
+    # Strict explicit allowlist ONLY: arbitrary/unverified or Tranco Top-50K domains (including
+    # adult/NSFW sites) MUST NEVER receive Trusted Platform Domain status.
+    trusted_root = bool(
+        official_trusted
+        and top_tld not in _UNTRUSTED_CATEGORY_TLDS
         and not is_puny
         and not has_at
         and sub_hits == 0
         and dom_impersonation_hits == 0
-        and not (path_hits > 0 and suspicious_host_path_hits > 0)
     )
     trusted_https = trusted_root and comp.scheme == "https"
 
@@ -487,7 +495,20 @@ def analyze_url_threat_signals(
                 candidate = unquote(candidate).strip()
             if candidate.lower().startswith(("http://", "https://")):
                 dest = parse_url_components(candidate)
-                if dest.host and not is_reputable_root_domain(
+                dest_tld = dest.suffix.split(".")[-1] if dest.suffix else ""
+                benign_oauth_callback = (
+                    official_trusted
+                    and comp.scheme == "https"
+                    and key in {"redirect_uri", "continue"}
+                    and dest.scheme == "https"
+                    and bool(dest.host)
+                    and not dest.is_ip
+                    and "xn--" not in dest.host
+                    and dest_tld not in cfg["abused_tlds"]
+                    and dest_tld not in _UNTRUSTED_CATEGORY_TLDS
+                    and not any(_brand_matches_sld(b, dest.sld, allow_fuzzy=True) for b in brands)
+                )
+                if not benign_oauth_callback and dest.host and not is_trusted_root_domain(
                     dest.registered_domain, dest.sld, dest.suffix, dest.host
                 ):
                     open_redirect_untrusted = True
@@ -554,7 +575,7 @@ def apply_domain_safeguard(
     is_shared = _is_shared_or_shortener(comp.host, comp.registered_domain)
     score = float(calibrated_prob)
 
-    # 1. Verified HTTPS platform or Top-50K reputable root domain safeguard
+    # 1. Verified HTTPS platform safeguard (strict explicit allowlist only)
     if (
         signals.trusted_root_https
         and not signals.has_at_symbol
@@ -565,16 +586,13 @@ def apply_domain_safeguard(
         safe_cap = min(0.015, max(0.0, allow_threshold * 0.72))
         if score > safe_cap:
             score = round(safe_cap, 6)
-        official = is_trusted_root_domain(comp.registered_domain, comp.sld, comp.suffix, comp.host)
         if redirect_unwrapped and wrapper_host:
             note = (
                 f"Redirect unwrapped ({wrapper_host} -> {comp.host}); "
-                "verified trusted destination domain"
+                "verified allowlisted destination domain"
             )
-        elif official:
-            note = f"Verified official platform root domain ({comp.registered_domain})"
         else:
-            note = f"Verified reputable HTTPS domain ({comp.registered_domain})"
+            note = f"Verified official platform allowlist domain ({comp.registered_domain})"
         return score, signals, note
 
     # 2. High-risk impersonation & IDN/punycode phishing guardrail
@@ -637,19 +655,49 @@ def apply_domain_safeguard(
         and sub_depth <= 2
         and host_hyphens <= 2
         and hex_ratio <= 0.03
-        and score >= block_threshold
     ):
-        review_cap = round(min(0.64, max(allow_threshold + 0.10, 0.58)), 6)
-        if block_threshold > review_cap:
-            score = review_cap
-        tld_label = f".{top_tld}" if top_tld else "unverified"
-        return (
-            score,
-            signals,
-            (
-                f"Unverified {tld_label} domain routed for slow-path review "
-                "(no brand impersonation or credential-bait cues detected)"
-            ),
+        clean_https = (
+            comp.scheme == "https"
+            and not is_abused_tld
+            and top_tld not in _UNTRUSTED_CATEGORY_TLDS
+            and not is_shared
         )
+        reputable_domain = not comp.is_ip and is_reputable_root_domain(
+            comp.registered_domain, comp.sld, comp.suffix, comp.host
+        )
+        if reputable_domain and clean_https and score > 0.15:
+            score = round(max(allow_threshold + 0.08, 0.15), 6)
+            return (
+                score,
+                signals,
+                f"Established domain ({comp.registered_domain}) routed for live verification",
+            )
+        review_cap = round(
+            min(0.36 if clean_https else 0.64, max(allow_threshold + 0.10, 0.34 if clean_https else 0.58)),
+            6,
+        )
+        if clean_https and score > review_cap:
+            score = review_cap
+            tld_label = f".{top_tld}" if top_tld else "unverified"
+            return (
+                score,
+                signals,
+                (
+                    f"Unverified {tld_label} HTTPS domain routed for live verification "
+                    "(no brand impersonation or phishing cues detected)"
+                ),
+            )
+        if not clean_https and score >= block_threshold:
+            if block_threshold > review_cap:
+                score = review_cap
+            tld_label = f".{top_tld}" if top_tld else "unverified"
+            return (
+                score,
+                signals,
+                (
+                    f"Unverified {tld_label} domain routed for slow-path review "
+                    "(no brand impersonation or credential-bait cues detected)"
+                ),
+            )
 
     return score, signals, None

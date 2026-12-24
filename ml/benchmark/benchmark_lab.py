@@ -41,6 +41,7 @@ from ml.benchmark.competitors import (  # noqa: E402
     VirusTotalBenchmarkAdapter,
     inspect_competitor_readiness,
 )
+from ml.benchmark.hard_negatives import HARD_BENIGN_CASES  # noqa: E402
 from ml.export.export_onnx import _extract_onnx_pos_probs, apply_calibration  # noqa: E402
 
 DATA_PROCESSED_DIR = ROOT_DIR / "ml" / "data" / "processed"
@@ -386,11 +387,62 @@ def run_benchmark(
                 "unified_verdict": unified["unified_verdict"],
                 "verification_coverage": unified["verification_coverage"],
                 "pred_flagged": is_private or (cal_prob >= allow_thr),
+                "pred_suspicious": unified["unified_verdict"] in {"BLOCKED", "SUSPICIOUS"},
                 "pred_blocked": is_private or (cal_prob >= block_thr),
                 "detected_layers": [l["layer"] for l in layers if l["status"] == "DETECTED"],
                 "latency_ms": elapsed_ms,
             }
         )
+
+    # Hard-benign regression check (zero-FP check on real-world OAuth/search/retail paths)
+    hard_benign_results: list[dict[str, Any]] = []
+    for hb in HARD_BENIGN_CASES:
+        t_url = hb.url
+        try:
+            c = normalizer.canonicalize_url(hb.url)
+            t_url = c.normalized_url
+            r_unwrapped = bool(c.redirect_unwrapped)
+            w_host = c.wrapper_host
+        except ValueError:
+            r_unwrapped = False
+            w_host = None
+        xh = np.asarray(extract([t_url]), dtype=np.float32)
+        rp = float(_extract_onnx_pos_probs(session.run(None, {input_name: xh}))[0])
+        cp = float(apply_calibration(np.array([rp]), thr_cfg["calibration"])[0])
+        cp, hsig, _ = apply_domain_safeguard(
+            t_url,
+            calibrated_prob=cp,
+            allow_threshold=allow_thr,
+            block_threshold=block_thr,
+            redirect_unwrapped=r_unwrapped,
+            wrapper_host=w_host,
+        )
+        hunified = normalize_unified_verdict(
+            stage="FAST_PATH",
+            threat_risk_score=int(round(cp * 100)),
+            calibrated_prob=cp,
+            allow_threshold=allow_thr,
+            block_threshold=block_thr,
+            is_prohibited_internal=False,
+            brand_risk_tier=hsig.brand_risk_tier,
+            trusted_root_https=hsig.trusted_root_https,
+        )
+        hard_benign_results.append(
+            {
+                "url": hb.url,
+                "category": hb.category,
+                "score": round(cp, 6),
+                "unified_verdict": hunified["unified_verdict"],
+                "false_positive": hunified["unified_verdict"] in {"BLOCKED", "SUSPICIOUS"},
+            }
+        )
+    hb_fp = sum(1 for r in hard_benign_results if r["false_positive"])
+    hard_benign_summary = {
+        "count": len(hard_benign_results),
+        "false_positives": hb_fp,
+        "false_positive_rate": round(hb_fp / max(1, len(hard_benign_results)), 4),
+        "cases": hard_benign_results,
+    }
 
     real_only = [r for r in evaluated if r["provenance"] == "held_out_test_real"]
     per_category = {
@@ -427,12 +479,15 @@ def run_benchmark(
         "leakage_audit": leakage_audit,
         "held_out_real_only": {
             "flag_or_block": _compute_metrics(real_only, pred_key="pred_flagged"),
+            "user_suspicious_or_block": _compute_metrics(real_only, pred_key="pred_suspicious"),
             "strict_block": _compute_metrics(real_only, pred_key="pred_blocked"),
         },
         "overall_all_categories": {
             "flag_or_block": _compute_metrics(evaluated, pred_key="pred_flagged"),
+            "user_suspicious_or_block": _compute_metrics(evaluated, pred_key="pred_suspicious"),
             "strict_block": _compute_metrics(evaluated, pred_key="pred_blocked"),
         },
+        "hard_benign_regression": hard_benign_summary,
         "per_category": per_category,
         "competitors": {
             "readiness": competitor_readiness,
@@ -451,8 +506,10 @@ def run_benchmark(
 
 def _write_markdown_report(report: dict[str, Any], out_path: Path) -> None:
     real_m = report["held_out_real_only"]["flag_or_block"]
+    real_u = report["held_out_real_only"]["user_suspicious_or_block"]
     real_b = report["held_out_real_only"]["strict_block"]
     all_m = report["overall_all_categories"]["flag_or_block"]
+    hb = report.get("hard_benign_regression", {})
     lines = [
         "# GuardURL Competitive Benchmark Report",
         "",
@@ -461,8 +518,10 @@ def _write_markdown_report(report: dict[str, Any], out_path: Path) -> None:
         "",
         "## Held-Out Real Test Subset (`test.parquet` only)",
         "",
-        f"- **Flagged/Slow-Path Gate (>= {report['operating_thresholds']['allow']}):** Precision={real_m.get('precision')}, Recall={real_m.get('recall')}, F1={real_m.get('f1_score')}, FPR={real_m.get('false_positive_rate')}, Latency p99={real_m.get('latency_ms', {}).get('p99')}ms",
+        f"- **Slow-Path Triage Dispatch (>= {report['operating_thresholds']['allow']}):** Precision={real_m.get('precision')}, Recall={real_m.get('recall')}, F1={real_m.get('f1_score')}, FPR={real_m.get('false_positive_rate')}, Latency p99={real_m.get('latency_ms', {}).get('p99')}ms",
+        f"- **User-Facing Suspicious/Block Decision (`SUSPICIOUS` / `BLOCKED`):** Precision={real_u.get('precision')}, Recall={real_u.get('recall')}, F1={real_u.get('f1_score')}, FPR={real_u.get('false_positive_rate')}",
         f"- **Strict Auto-Block Gate (>= {report['operating_thresholds']['block']}):** Precision={real_b.get('precision')}, Recall={real_b.get('recall')}, F1={real_b.get('f1_score')}, FPR={real_b.get('false_positive_rate')}, Brier={real_b.get('brier_score')}",
+        f"- **Hard-Benign Real-World Corpus (N={hb.get('count', 0)}):** False Positives={hb.get('false_positives', 0)} (FPR={hb.get('false_positive_rate', 0.0)})",
         "",
         "## All 10 Benchmark Categories (Flag/Block Gate)",
         "",

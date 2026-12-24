@@ -246,3 +246,69 @@ def test_component_brand_weighting_and_trusted_root_allowlist() -> None:
     )
     assert port_adj >= 0.947086
 
+
+def test_non_allowlisted_adult_or_tranco_domain_never_gets_trusted_platform_label() -> None:
+    from guardurl_features import (
+        analyze_url_threat_signals,
+        apply_domain_safeguard,
+        classify_risk_tier,
+        evaluate_stage1_layers,
+        normalize_unified_verdict,
+    )
+
+    test_url = "https://beeg.porn/xnxx/tag/teen-bid-dick-shemale/"
+    sig = analyze_url_threat_signals(test_url)
+    assert sig.is_trusted_root is False
+    assert sig.trusted_root_https is False
+
+    _, adj_sig, note = apply_domain_safeguard(
+        test_url,
+        calibrated_prob=0.10,
+        allow_threshold=0.021196,
+        block_threshold=0.947086,
+    )
+    assert adj_sig.is_trusted_root is False
+    assert adj_sig.trusted_root_https is False
+    assert not note or "reputable" not in note.lower()
+
+    layers = evaluate_stage1_layers(test_url, calibrated_prob=0.10, signals=sig)
+    rep_layer = next(item for item in layers if item["layer"] == "domain_reputation_analysis")
+    assert rep_layer["status"] != "PASSED"
+    assert "trusted" not in rep_layer["detail"].lower()
+
+    tier10 = classify_risk_tier(10)
+    assert tier10 == {"risk_tier": "LOW_RISK", "risk_tier_label": "Low Risk"}
+    verdict10 = normalize_unified_verdict(stage="FAST_PATH", threat_risk_score=10, calibrated_prob=0.10)
+    assert verdict10["risk_tier"] == "LOW_RISK"
+    assert verdict10["risk_tier_label"] == "Low Risk"
+
+
+def test_clean_unlisted_and_tranco_https_sites_never_false_block_on_fast_path() -> None:
+    from guardurl_features import apply_domain_safeguard, normalize_unified_verdict
+
+    for url, raw_score in (
+        ("https://news.ycombinator.com/", 0.908),
+        ("https://arxiv.org/abs/2301.00001", 0.672),
+        ("https://www.coursera.org/", 0.976),
+        ("https://www.keekass.com/", 0.969),
+    ):
+        adj, sig, _ = apply_domain_safeguard(
+            url,
+            calibrated_prob=raw_score,
+            allow_threshold=0.021196,
+            block_threshold=0.947086,
+        )
+        assert adj < 0.40, (url, adj)
+        unified = normalize_unified_verdict(
+            stage="FAST_PATH",
+            threat_risk_score=int(round(adj * 100)),
+            calibrated_prob=adj,
+            allow_threshold=0.021196,
+            block_threshold=0.947086,
+            brand_risk_tier=sig.brand_risk_tier,
+            trusted_root_https=sig.trusted_root_https,
+        )
+        assert unified["unified_verdict"] == "VERIFICATION_INCOMPLETE", (url, unified)
+
+
+

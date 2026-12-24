@@ -21,12 +21,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,8 +48,8 @@ ProviderStatus = Literal[
 # HttpTransport: (method, url, headers_dict, body_bytes|None, timeout_sec) -> (status_code, raw_bytes)
 HttpTransport = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]]
 
-_TIMEOUT_SEC = 3.5
-_CACHE_TTL_SEC = 300.0
+_TIMEOUT_SEC = 2.5
+_CACHE_TTL_SEC = 900.0
 _ROOT_DIR = Path(__file__).resolve().parents[3]
 
 
@@ -463,24 +465,16 @@ class OpenPhishLocalProvider:
         self._path = feed_path or (_ROOT_DIR / "ml" / "data" / "raw" / "openphish_feed.txt")
         self._transport = transport
 
-    def _load_live_entries(self) -> frozenset[str] | None:
-        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
-            return None
-        use_shared_cache = self._transport is default_http_transport
-        now = time.monotonic()
-        if use_shared_cache:
-            with OpenPhishLocalProvider._FEED_LOCK:
-                cached = OpenPhishLocalProvider._CACHED_ENTRIES
-                if cached and (now - cached[0]) < 21_600.0:
-                    return cached[1]
+    _REFRESH_INFLIGHT = False
+
+    def _refresh_live_sync(self, *, timeout_sec: float = 12.0) -> frozenset[str] | None:
         try:
-            code, raw = _call_with_retry(
-                self._transport,
+            code, raw = self._transport(
                 "GET",
                 self.FEED_URL,
                 {"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "text/plain"},
                 None,
-                retries=0,
+                timeout_sec,
             )
             if code == 200 and raw:
                 parsed = frozenset(
@@ -489,12 +483,60 @@ class OpenPhishLocalProvider:
                     if line.strip() and line.strip().startswith(("http://", "https://"))
                 )
                 if parsed:
-                    if use_shared_cache:
-                        with OpenPhishLocalProvider._FEED_LOCK:
-                            OpenPhishLocalProvider._CACHED_ENTRIES = (time.monotonic(), parsed)
+                    with OpenPhishLocalProvider._FEED_LOCK:
+                        OpenPhishLocalProvider._CACHED_ENTRIES = (time.monotonic(), parsed)
+                    try:
+                        self._path.parent.mkdir(parents=True, exist_ok=True)
+                        self._path.write_text(raw.decode("utf-8", errors="ignore"), encoding="utf-8")
+                    except OSError:
+                        pass
                     return parsed
         except (TimeoutError, OSError, urllib.error.URLError):
             pass
+        return None
+
+    def _trigger_background_refresh(self) -> None:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return
+        with OpenPhishLocalProvider._FEED_LOCK:
+            if OpenPhishLocalProvider._REFRESH_INFLIGHT:
+                return
+            OpenPhishLocalProvider._REFRESH_INFLIGHT = True
+
+        def _worker() -> None:
+            try:
+                self._refresh_live_sync(timeout_sec=12.0)
+            finally:
+                with OpenPhishLocalProvider._FEED_LOCK:
+                    OpenPhishLocalProvider._REFRESH_INFLIGHT = False
+
+        threading.Thread(target=_worker, daemon=True, name="guardurl-openphish-sync").start()
+
+    def _load_live_entries(self) -> frozenset[str] | None:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return None
+        if self._transport is not default_http_transport:
+            return self._refresh_live_sync(timeout_sec=_TIMEOUT_SEC)
+        now = time.monotonic()
+        with OpenPhishLocalProvider._FEED_LOCK:
+            cached = OpenPhishLocalProvider._CACHED_ENTRIES
+            if cached and (now - cached[0]) < 21_600.0:
+                return cached[1]
+        # Serve immediately from local synced feed snapshot if available while refreshing live feed asynchronously
+        self._trigger_background_refresh()
+        if self._path.exists():
+            try:
+                parsed = frozenset(
+                    line.strip().rstrip("/").lower()
+                    for line in self._path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if line.strip() and line.strip().startswith(("http://", "https://"))
+                )
+                if parsed:
+                    with OpenPhishLocalProvider._FEED_LOCK:
+                        OpenPhishLocalProvider._CACHED_ENTRIES = (time.monotonic() - 21_000.0, parsed)
+                    return parsed
+            except OSError:
+                pass
         return None
 
     def query(self, url: str) -> ProviderResult:
@@ -515,7 +557,7 @@ class OpenPhishLocalProvider:
                 self.name,
                 "NO_MATCH",
                 70,
-                f"Checked live OpenPhish community feed ({len(live_entries)} URLs) — no match",
+                f"Checked OpenPhish community feed ({len(live_entries)} URLs) — no match",
                 _now_iso(),
                 freshness_seconds=0,
             )
@@ -556,63 +598,112 @@ class OpenPhishLocalProvider:
 
 
 class CertTransparencyProvider:
-    """Public Certificate Transparency lookup (crt.sh) verifying issued SSL certificate history."""
+    """Public Certificate Transparency lookup racing crt.sh and CertSpotter concurrently."""
 
     name = "cert_transparency"
 
     def __init__(self, transport: HttpTransport = default_http_transport) -> None:
         self._transport = transport
 
-    def query(self, url: str) -> ProviderResult:
-        if os.environ.get("GUARDURL_ENABLE_LIVE_CT", "true").strip().lower() == "false":
-            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "Certificate Transparency lookup disabled", _now_iso())
-        host = (urllib.parse.urlsplit(url if "://" in url else f"https://{url}").hostname or "").lower().strip(".")
-        if not host or "." not in host:
-            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid hostname for CT lookup", _now_iso())
+    @staticmethod
+    def _parse_ct_rows(raw: bytes) -> list[Any] | None:
+        try:
+            rows = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return rows if isinstance(rows, list) else None
 
-        cache_key = f"{self.name}:{host}"
-        cached = _INTEL_CACHE.get(cache_key)
-        if cached and cached.status != "STALE":
-            return cached
+    def _query_endpoint(self, ct_source: str, endpoint_url: str) -> tuple[str, list[Any] | None, str]:
         try:
             code, raw = _call_with_retry(
                 self._transport,
                 "GET",
-                f"https://crt.sh/?q={urllib.parse.quote(host)}&output=json",
+                endpoint_url,
                 {"User-Agent": "GuardURL-CT/1.0", "Accept": "application/json"},
                 None,
                 retries=0,
             )
+            if code == 200:
+                parsed = self._parse_ct_rows(raw)
+                if parsed is not None:
+                    return ct_source, parsed, ""
+                return ct_source, None, f"Invalid JSON from {ct_source}"
+            if code == 429:
+                return ct_source, None, f"{ct_source} rate limited"
+            return ct_source, None, f"{ct_source} HTTP {code}"
         except (TimeoutError, OSError, urllib.error.URLError) as exc:
-            return ProviderResult(self.name, "UNAVAILABLE", 0, f"crt.sh error: {exc.__class__.__name__}", _now_iso())
+            return ct_source, None, f"{ct_source} error: {exc.__class__.__name__}"
 
-        if code == 429:
-            return ProviderResult(self.name, "RATE_LIMITED", 0, "crt.sh rate limited", _now_iso())
-        if code != 200:
-            return ProviderResult(self.name, "UNAVAILABLE", 0, f"crt.sh HTTP {code}", _now_iso())
+    def query(self, url: str) -> ProviderResult:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_CT", "true").strip().lower() == "false":
+            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "Certificate Transparency lookup disabled", _now_iso())
+        host, root_host = _extract_host_and_root(url)
+        if not host or "." not in host:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid hostname for CT lookup", _now_iso())
 
+        cache_key = f"{self.name}:{root_host}"
+        cached = _INTEL_CACHE.get(cache_key)
+        if cached and cached.status != "STALE":
+            return cached
+
+        rows: list[Any] | None = None
+        ct_source = "crt.sh"
+        last_err = "CT providers unavailable"
+
+        pool = ThreadPoolExecutor(max_workers=2)
+        futs = [
+            pool.submit(
+                self._query_endpoint,
+                "crt.sh",
+                f"https://crt.sh/?q={urllib.parse.quote(root_host)}&output=json",
+            ),
+            pool.submit(
+                self._query_endpoint,
+                "certspotter",
+                f"https://api.certspotter.com/v1/issuances?domain={urllib.parse.quote(root_host)}&expand=dns_names",
+            ),
+        ]
         try:
-            rows = json.loads(raw.decode("utf-8", errors="replace"))
-        except (ValueError, UnicodeDecodeError):
-            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid JSON from crt.sh", _now_iso())
+            pending = set(futs)
+            deadline = time.monotonic() + (_TIMEOUT_SEC + 0.3)
+            while pending:
+                rem = max(0.05, deadline - time.monotonic())
+                done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for f in done:
+                    src, parsed, err = f.result()
+                    if parsed is not None:
+                        rows = parsed
+                        ct_source = src
+                        pending = set()
+                        break
+                    if err:
+                        last_err = err
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
-        if isinstance(rows, list) and rows:
+        if rows is None:
+            status_out: ProviderStatus = "RATE_LIMITED" if "rate limited" in last_err else "UNAVAILABLE"
+            return ProviderResult(self.name, status_out, 0, last_err, _now_iso())
+
+        if rows:
             res = ProviderResult(
                 self.name,
                 "NO_MATCH",
                 72,
-                f"Observed {len(rows)} Certificate Transparency log entry/entries for {host}",
+                f"Observed {len(rows)} Certificate Transparency log entry/entries for {root_host} ({ct_source})",
                 _now_iso(),
-                metadata={"cert_entries": len(rows)},
+                metadata={"cert_entries": len(rows), "ct_source": ct_source},
             )
         else:
             res = ProviderResult(
                 self.name,
                 "NO_MATCH",
                 55,
-                f"No Certificate Transparency entries indexed for {host}",
+                f"No Certificate Transparency entries indexed for {root_host} ({ct_source})",
                 _now_iso(),
-                metadata={"cert_entries": 0},
+                metadata={"cert_entries": 0, "ct_source": ct_source},
             )
         _INTEL_CACHE.put(cache_key, res)
         return res
@@ -690,30 +781,598 @@ class UrlhausPublicFeedProvider:
         )
 
 
+def _extract_host_and_root(url: str) -> tuple[str, str]:
+    host = (urllib.parse.urlsplit(url if "://" in url else f"https://{url}").hostname or "").lower().strip(".")
+    labels = [p for p in host.split(".") if p]
+    root = ".".join(labels[-2:]) if len(labels) >= 2 else host
+    if len(labels) >= 3 and labels[-2] in {"co", "com", "org", "net", "gov", "edu", "ac"} and len(labels[-1]) == 2:
+        root = ".".join(labels[-3:])
+    return host, root
+
+
+class SpamhausDblProvider:
+    """Spamhaus Domain Block List (DBL) real-time DNSBL query (zero API key required)."""
+
+    name = "spamhaus_dbl"
+
+    def __init__(self, resolver: Callable[[str], list[str]] | None = None) -> None:
+        self._resolver = resolver or (lambda q: socket.gethostbyname_ex(q)[2])
+
+    def query(self, url: str) -> ProviderResult:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "Spamhaus DBL disabled", _now_iso())
+        host, root = _extract_host_and_root(url)
+        if not host or "." not in host:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid domain for DBL lookup", _now_iso())
+        if all(part.isdigit() for part in host.split(".")) or ":" in host:
+            return ProviderResult(self.name, "NO_MATCH", 60, "Domain DBL skipped for raw IP literal", _now_iso())
+
+        cache_key = f"{self.name}:{root}"
+        cached = _INTEL_CACHE.get(cache_key)
+        if cached and cached.status != "STALE":
+            return cached
+
+        try:
+            answers = self._resolver(f"{root}.dbl.spamhaus.org")
+        except socket.gaierror:
+            res = ProviderResult(self.name, "NO_MATCH", 76, f"Not listed on Spamhaus DBL ({root})", _now_iso())
+            _INTEL_CACHE.put(cache_key, res)
+            return res
+        except OSError as exc:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"Spamhaus DBL error ({exc})", _now_iso())
+
+        # Spamhaus 127.255.255.* codes indicate public resolver rate limiting, NOT domain listings
+        if any(str(ip).startswith("127.255.255.") for ip in answers):
+            return ProviderResult(
+                self.name,
+                "RATE_LIMITED",
+                0,
+                "Spamhaus DBL queried from shared public resolver (rate limited)",
+                _now_iso(),
+            )
+        listed_ips = [str(ip) for ip in answers if str(ip).startswith("127.0.1.")]
+        if listed_ips:
+            res = ProviderResult(
+                self.name,
+                "CONFIRMED_MALICIOUS",
+                94,
+                f"Domain {root} actively listed on Spamhaus DBL ({', '.join(listed_ips)})",
+                _now_iso(),
+                threat_type="phishing_or_malware_domain",
+            )
+            _INTEL_CACHE.put(cache_key, res)
+            return res
+        return ProviderResult(self.name, "NO_MATCH", 70, f"No active threat return from Spamhaus DBL ({root})", _now_iso())
+
+
+class UrlScanPublicProvider:
+    """URLScan.io public community scan-history lookup (zero API key required)."""
+
+    name = "urlscan_public"
+
+    def __init__(self, transport: HttpTransport = default_http_transport) -> None:
+        self._transport = transport
+
+    def query(self, url: str) -> ProviderResult:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "URLScan public search disabled", _now_iso())
+        host, root = _extract_host_and_root(url)
+        if not host or "." not in host:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid hostname for URLScan lookup", _now_iso())
+
+        cache_key = f"{self.name}:{root}"
+        cached = _INTEL_CACHE.get(cache_key)
+        if cached and cached.status != "STALE":
+            return cached
+
+        try:
+            code, raw = _call_with_retry(
+                self._transport,
+                "GET",
+                f"https://urlscan.io/api/v1/search/?q=domain:{urllib.parse.quote(root)}&size=5",
+                {"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "application/json"},
+                None,
+                retries=0,
+            )
+        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"URLScan unreachable ({exc})", _now_iso())
+
+        if code == 429:
+            return ProviderResult(self.name, "RATE_LIMITED", 0, "URLScan public search rate limited", _now_iso())
+        if code != 200:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"URLScan HTTP {code}", _now_iso())
+
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid JSON from URLScan", _now_iso())
+
+        results = payload.get("results") or []
+        total = int(payload.get("total") or len(results))
+        malicious_hits = 0
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            task_dom = str((item.get("task") or {}).get("domain") or "").lower().strip(".")
+            if task_dom and task_dom != root and not task_dom.endswith(f".{root}"):
+                continue
+            overall = ((item.get("verdicts") or {}).get("overall") or {}) if isinstance(item.get("verdicts"), dict) else {}
+            if overall.get("malicious") is True:
+                malicious_hits += 1
+
+        if malicious_hits >= 2:
+            res = ProviderResult(
+                self.name,
+                "CONFIRMED_MALICIOUS",
+                88,
+                f"URLScan.io community verdicts flagged {root} as malicious across {malicious_hits} recent scans",
+                _now_iso(),
+                threat_type="urlscan_malicious",
+            )
+        else:
+            res = ProviderResult(
+                self.name,
+                "NO_MATCH",
+                72,
+                f"Checked URLScan.io public history ({total} indexed scans) — no consensus malicious verdict",
+                _now_iso(),
+                metadata={"total_scans": total},
+            )
+        _INTEL_CACHE.put(cache_key, res)
+        return res
+
+
+class AlienVaultOtxProvider:
+    """AlienVault OTX open domain intelligence lookup (whitelist-aware, zero API key)."""
+
+    name = "otx_alienvault"
+    _MALICIOUS_KEYWORDS = ("phish", "malware", "ransomware", "trojan", "botnet", "c2", "stealer", "credential")
+
+    def __init__(self, transport: HttpTransport = default_http_transport) -> None:
+        self._transport = transport
+
+    def query(self, url: str) -> ProviderResult:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "AlienVault OTX lookup disabled", _now_iso())
+        host, root = _extract_host_and_root(url)
+        if not host or "." not in host:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid hostname for OTX lookup", _now_iso())
+
+        cache_key = f"{self.name}:{root}"
+        cached = _INTEL_CACHE.get(cache_key)
+        if cached and cached.status != "STALE":
+            return cached
+
+        try:
+            code, raw = _call_with_retry(
+                self._transport,
+                "GET",
+                f"https://otx.alienvault.com/api/v1/indicators/domain/{urllib.parse.quote(root)}/general",
+                {"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "application/json"},
+                None,
+                retries=0,
+            )
+        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"AlienVault OTX unreachable ({exc})", _now_iso())
+
+        if code == 429:
+            return ProviderResult(self.name, "RATE_LIMITED", 0, "AlienVault OTX rate limited", _now_iso())
+        if code != 200:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"AlienVault OTX HTTP {code}", _now_iso())
+
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid JSON from AlienVault OTX", _now_iso())
+
+        validations = data.get("validation") or []
+        is_whitelisted = any(
+            any(tok in str(v.get(k) or "").lower() for tok in ("whitelist", "majestic", "umbrella", "akamai"))
+            for v in validations
+            if isinstance(v, dict)
+            for k in ("source", "name", "message")
+        )
+        pulse_info = data.get("pulse_info") or {}
+        pulse_count = int(pulse_info.get("count") or 0)
+
+        if is_whitelisted:
+            res = ProviderResult(
+                self.name,
+                "CONFIRMED_CLEAN",
+                80,
+                f"AlienVault OTX: whitelisted domain ({pulse_count} informational pulses)",
+                _now_iso(),
+            )
+        else:
+            pulses = pulse_info.get("pulses") or []
+            mal_pulses = sum(
+                1
+                for p in pulses[:25]
+                if isinstance(p, dict)
+                and any(
+                    kw in f"{p.get('name', '')} {' '.join(str(t) for t in (p.get('tags') or []))}".lower()
+                    for kw in self._MALICIOUS_KEYWORDS
+                )
+            )
+            if pulse_count >= 3 and mal_pulses >= 2:
+                res = ProviderResult(
+                    self.name,
+                    "CONFIRMED_MALICIOUS",
+                    86,
+                    f"AlienVault OTX reports {mal_pulses} active phishing/malware pulses for {root}",
+                    _now_iso(),
+                    threat_type="otx_threat_pulse",
+                )
+            else:
+                res = ProviderResult(
+                    self.name,
+                    "NO_MATCH",
+                    68,
+                    f"Checked AlienVault OTX ({pulse_count} pulses) — no unwhitelisted threat consensus",
+                    _now_iso(),
+                    metadata={"pulse_count": pulse_count},
+                )
+        _INTEL_CACHE.put(cache_key, res)
+        return res
+
+
+class PhishStatsProvider:
+    """PhishStats live phishing URL exact-match lookup (zero API key required)."""
+
+    name = "phishstats"
+
+    def __init__(self, transport: HttpTransport = default_http_transport) -> None:
+        self._transport = transport
+
+    def query(self, url: str) -> ProviderResult:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "PhishStats lookup disabled", _now_iso())
+        clean_url = url.strip().rstrip("/")
+        if not clean_url.startswith(("http://", "https://")):
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid URL for PhishStats lookup", _now_iso())
+
+        cache_key = f"{self.name}:{clean_url.lower()}"
+        cached = _INTEL_CACHE.get(cache_key)
+        if cached and cached.status != "STALE":
+            return cached
+
+        where_q = urllib.parse.quote(f"(url,eq,{clean_url})", safe="(),")
+        try:
+            code, raw = _call_with_retry(
+                self._transport,
+                "GET",
+                f"https://api.phishstats.info/api/phishing?_where={where_q}",
+                {"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "application/json"},
+                None,
+                retries=0,
+            )
+        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"PhishStats unreachable ({exc})", _now_iso())
+
+        if code == 429:
+            return ProviderResult(self.name, "RATE_LIMITED", 0, "PhishStats rate limited", _now_iso())
+        if code != 200:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, f"PhishStats HTTP {code}", _now_iso())
+
+        try:
+            rows = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid JSON from PhishStats", _now_iso())
+
+        high_hits = [
+            r for r in (rows if isinstance(rows, list) else [])
+            if isinstance(r, dict) and float(r.get("score") or 0.0) >= 4.0
+        ]
+        if high_hits:
+            top_score = max(float(r.get("score") or 0.0) for r in high_hits)
+            res = ProviderResult(
+                self.name,
+                "CONFIRMED_MALICIOUS",
+                88,
+                f"Exact URL reported in PhishStats live feed (score={top_score:.1f})",
+                _now_iso(),
+                threat_type="phishing",
+            )
+        else:
+            res = ProviderResult(
+                self.name,
+                "NO_MATCH",
+                70,
+                "Exact URL not listed in PhishStats live database",
+                _now_iso(),
+            )
+        _INTEL_CACHE.put(cache_key, res)
+        return res
+
+
+class PhishingDatabaseProvider:
+    """mitchellkrogza/Phishing.Database active domain blocklist (0 API key, async refresh + RAM lookup)."""
+
+    name = "phishing_db"
+    FEED_URL = "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt"
+    _LOCK = threading.Lock()
+    _DOMAINS: tuple[float, frozenset[str]] | None = None
+    _REFRESH_INFLIGHT = False
+
+    def __init__(
+        self,
+        feed_path: Path | None = None,
+        transport: HttpTransport = default_http_transport,
+    ) -> None:
+        self._path = feed_path or (_ROOT_DIR / "ml" / "data" / "raw" / "phishing_domains_active.txt")
+        self._transport = transport
+
+    @staticmethod
+    def _parse_domains(raw_text: str) -> frozenset[str]:
+        return frozenset(
+            line.strip().lower().lstrip(".")
+            for line in raw_text.splitlines()
+            if line.strip() and not line.startswith("#") and "." in line
+        )
+
+    def _refresh_sync(self, *, timeout_sec: float = 12.0) -> frozenset[str] | None:
+        try:
+            req = urllib.request.Request(
+                self.FEED_URL,
+                headers={"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "text/plain"},
+                method="GET",
+            )
+            if self._transport is default_http_transport:
+                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                    if int(resp.status) == 200:
+                        raw_bytes = resp.read(20_000_000)
+                        text = raw_bytes.decode("utf-8", errors="ignore")
+                    else:
+                        return None
+            else:
+                code, raw_bytes = self._transport("GET", self.FEED_URL, {"User-Agent": "GuardURL-ThreatIntel/1.0"}, None, timeout_sec)
+                if code != 200 or not raw_bytes:
+                    return None
+                text = raw_bytes.decode("utf-8", errors="ignore")
+
+            parsed = self._parse_domains(text)
+            if parsed:
+                with PhishingDatabaseProvider._LOCK:
+                    PhishingDatabaseProvider._DOMAINS = (time.monotonic(), parsed)
+                try:
+                    self._path.parent.mkdir(parents=True, exist_ok=True)
+                    self._path.write_text(text, encoding="utf-8")
+                except OSError:
+                    pass
+                return parsed
+        except (TimeoutError, OSError, urllib.error.URLError):
+            pass
+        return None
+
+    def trigger_background_refresh(self) -> None:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return
+        with PhishingDatabaseProvider._LOCK:
+            if PhishingDatabaseProvider._REFRESH_INFLIGHT:
+                return
+            PhishingDatabaseProvider._REFRESH_INFLIGHT = True
+
+        def _worker() -> None:
+            try:
+                self._refresh_sync(timeout_sec=12.0)
+            finally:
+                with PhishingDatabaseProvider._LOCK:
+                    PhishingDatabaseProvider._REFRESH_INFLIGHT = False
+
+        threading.Thread(target=_worker, daemon=True, name="guardurl-phishdb-sync").start()
+
+    def _load_domains(self) -> frozenset[str] | None:
+        if self._transport is not default_http_transport:
+            return self._refresh_sync(timeout_sec=_TIMEOUT_SEC)
+        now = time.monotonic()
+        with PhishingDatabaseProvider._LOCK:
+            cached = PhishingDatabaseProvider._DOMAINS
+            if cached and (now - cached[0]) < 21_600.0:
+                return cached[1]
+        self.trigger_background_refresh()
+        if self._path.exists():
+            try:
+                parsed = self._parse_domains(self._path.read_text(encoding="utf-8", errors="ignore"))
+                if parsed:
+                    with PhishingDatabaseProvider._LOCK:
+                        PhishingDatabaseProvider._DOMAINS = (time.monotonic() - 20_000.0, parsed)
+                    return parsed
+            except OSError:
+                pass
+        return None
+
+    def query(self, url: str) -> ProviderResult:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return ProviderResult(self.name, "NOT_CONFIGURED", 0, "Phishing.Database disabled", _now_iso())
+        host, _ = _extract_host_and_root(url)
+        if not host or "." not in host:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Invalid host for Phishing.Database lookup", _now_iso())
+        entries = self._load_domains()
+        if entries is None:
+            return ProviderResult(self.name, "UNAVAILABLE", 0, "Phishing.Database snapshot syncing in background", _now_iso())
+        if host in entries:
+            return ProviderResult(
+                self.name,
+                "CONFIRMED_MALICIOUS",
+                90,
+                f"Host {host} actively listed in Phishing.Database verified feed",
+                _now_iso(),
+                threat_type="phishing",
+            )
+        return ProviderResult(
+            self.name,
+            "NO_MATCH",
+            72,
+            f"Checked {len(entries):,} active Phishing.Database domains — no match",
+            _now_iso(),
+        )
+
+
+class FeodoTrackerProvider:
+    """abuse.ch Feodo Tracker live botnet C2 IP blocklist (zero API key, async refresh)."""
+
+    name = "abuse_ch_feodo"
+    FEED_URL = "https://feodotracker.abuse.ch/downloads/ipblocklist.txt"
+    _LOCK = threading.Lock()
+    _IPS: tuple[float, frozenset[str]] | None = None
+    _REFRESH_INFLIGHT = False
+
+    def __init__(self, transport: HttpTransport = default_http_transport) -> None:
+        self._transport = transport
+
+    def _refresh_sync(self, *, timeout_sec: float = 14.0) -> frozenset[str] | None:
+        try:
+            code, raw = self._transport(
+                "GET",
+                self.FEED_URL,
+                {"User-Agent": "GuardURL-ThreatIntel/1.0", "Accept": "text/plain"},
+                None,
+                timeout_sec,
+            )
+            if code == 200 and raw:
+                ips = frozenset(
+                    line.strip()
+                    for line in raw.decode("utf-8", errors="ignore").splitlines()
+                    if line.strip() and not line.startswith("#")
+                )
+                if ips:
+                    with FeodoTrackerProvider._LOCK:
+                        FeodoTrackerProvider._IPS = (time.monotonic(), ips)
+                    return ips
+        except (TimeoutError, OSError, urllib.error.URLError):
+            pass
+        return None
+
+    def trigger_background_refresh(self) -> None:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false":
+            return
+        with FeodoTrackerProvider._LOCK:
+            if FeodoTrackerProvider._REFRESH_INFLIGHT:
+                return
+            FeodoTrackerProvider._REFRESH_INFLIGHT = True
+
+        def _worker() -> None:
+            try:
+                self._refresh_sync(timeout_sec=14.0)
+            finally:
+                with FeodoTrackerProvider._LOCK:
+                    FeodoTrackerProvider._REFRESH_INFLIGHT = False
+
+        threading.Thread(target=_worker, daemon=True, name="guardurl-feodo-sync").start()
+
+    def check_ips(self, ips: list[str]) -> ProviderResult | None:
+        if os.environ.get("GUARDURL_ENABLE_LIVE_THREAT_INTEL", "true").strip().lower() == "false" or not ips:
+            return None
+        with FeodoTrackerProvider._LOCK:
+            cached = FeodoTrackerProvider._IPS
+            ip_set = cached[1] if cached else None
+        if ip_set is None:
+            self.trigger_background_refresh()
+            return None
+        matched = [ip for ip in ips if ip in ip_set]
+        if matched:
+            return ProviderResult(
+                self.name,
+                "CONFIRMED_MALICIOUS",
+                96,
+                f"Resolved IP {matched[0]} is an active abuse.ch Feodo Tracker botnet C2 server",
+                _now_iso(),
+                threat_type="botnet_c2",
+            )
+        return ProviderResult(
+            self.name,
+            "NO_MATCH",
+            74,
+            f"Checked {len(ip_set)} active abuse.ch Feodo C2 IPs — no match",
+            _now_iso(),
+        )
+
+
+def warm_threat_feeds() -> None:
+    """Kick off non-blocking startup warmers for community threat-intel feeds and keep-alive DoH."""
+    OpenPhishLocalProvider()._load_live_entries()
+    PhishingDatabaseProvider().trigger_background_refresh()
+    FeodoTrackerProvider().trigger_background_refresh()
+    try:
+        from .ssrf import warm_dns_pool
+
+        threading.Thread(target=warm_dns_pool, daemon=True, name="guardurl-doh-warmer").start()
+    except Exception:
+        pass
+
+
 def query_threat_intelligence(
     url: str,
     *,
     providers: list[Any] | None = None,
+    budget_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Query all configured threat-intel providers and return normalized findings & availability."""
+    """Query active threat-intel providers in parallel and return normalized findings & availability."""
     has_urlhaus_key = not _is_placeholder_key(os.environ.get("URLHAUS_AUTH_KEY", ""))
+    has_phishtank_key = not _is_placeholder_key(os.environ.get("PHISHTANK_API_KEY", ""))
+    has_gsb_key = not _is_placeholder_key(os.environ.get("GOOGLE_SAFE_BROWSING_API_KEY", ""))
+    has_vt_key = not _is_placeholder_key(os.environ.get("VIRUSTOTAL_API_KEY", ""))
+
+    optional_unconfigured: list[str] = []
     default_list: list[Any] = [
         OpenPhishLocalProvider(),
-        UrlhausProvider() if has_urlhaus_key else UrlhausPublicFeedProvider(),
+        PhishingDatabaseProvider(),
+        SpamhausDblProvider(),
         CertTransparencyProvider(),
-        PhishTankProvider(),
-        GoogleSafeBrowsingProvider(),
-        VirusTotalProvider(),
+        AlienVaultOtxProvider(),
+        PhishStatsProvider(),
     ]
-    active_providers = providers or default_list
+    if os.environ.get("GUARDURL_ENABLE_URLSCAN", "false").strip().lower() == "true":
+        default_list.append(UrlScanPublicProvider())
+    if providers is None:
+        if has_urlhaus_key:
+            default_list.append(UrlhausProvider())
+        else:
+            optional_unconfigured.append("urlhaus")
+        if has_phishtank_key:
+            default_list.append(PhishTankProvider())
+        else:
+            optional_unconfigured.append("phishtank")
+        if has_gsb_key:
+            default_list.append(GoogleSafeBrowsingProvider())
+        else:
+            optional_unconfigured.append("google_safe_browsing")
+        if has_vt_key:
+            default_list.append(VirusTotalProvider())
+        else:
+            optional_unconfigured.append("virustotal")
+
+    active_providers = providers if providers is not None else default_list
 
     results: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
     checked: list[str] = []
     unavailable: list[str] = []
+    provider_results: list[ProviderResult] = []
 
-    for provider in active_providers:
-        res: ProviderResult = provider.query(url)
+    if len(active_providers) > 1:
+        pool = ThreadPoolExecutor(max_workers=min(8, len(active_providers)))
+        fut_map = [(p, pool.submit(p.query, url)) for p in active_providers]
+        try:
+            done_set, _ = wait([f for _, f in fut_map], timeout=budget_seconds)
+            for p, fut in fut_map:
+                if fut in done_set:
+                    try:
+                        provider_results.append(fut.result())
+                    except Exception as exc:
+                        provider_results.append(
+                            ProviderResult(getattr(p, "name", "unknown"), "UNAVAILABLE", 0, f"provider error ({exc})", _now_iso())
+                        )
+                else:
+                    provider_results.append(
+                        ProviderResult(getattr(p, "name", "unknown"), "UNAVAILABLE", 0, "exceeded fast scan budget (finishing in background)", _now_iso())
+                    )
+        finally:
+            pool.shutdown(wait=budget_seconds is None, cancel_futures=budget_seconds is not None)
+    else:
+        provider_results = [p.query(url) for p in active_providers]
+
+    for res in provider_results:
         results.append(res.as_dict())
         if res.status in {"CONFIRMED_MALICIOUS", "CONFIRMED_CLEAN", "NO_MATCH"}:
             checked.append(res.provider)
@@ -742,6 +1401,7 @@ def query_threat_intelligence(
         "providers": results,
         "providers_checked": checked,
         "providers_unavailable": unavailable,
+        "optional_unconfigured": optional_unconfigured,
         "confirmed_malicious": any(r["status"] == "CONFIRMED_MALICIOUS" for r in results),
         "findings": findings,
         "checked_at": _now_iso(),

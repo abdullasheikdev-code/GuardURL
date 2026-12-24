@@ -58,8 +58,8 @@ aws s3 sync ml/models s3://<your-guardurl-artifacts-bucket>/guardurl/models
 Provision an Ubuntu 24.04 EC2 instance (`t3.xlarge` or `m6i.xlarge` recommended for JVM + Python + Node + Kafka) with Docker + Docker Compose v2 behind an HTTPS Application Load Balancer (or Caddy/Nginx TLS termination -> port `3000`):
 
 ```bash
-git clone https://github.com/<your-github-username>/guardurl.git
-cd guardurl
+git clone https://github.com/abdullasheikdev-code/GuardURL.git
+cd GuardURL
 export GUARDURL_ARTIFACTS_S3_URI=s3://<your-guardurl-artifacts-bucket>/guardurl
 ./scripts/fetch_artifacts_s3.sh
 

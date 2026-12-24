@@ -8,6 +8,7 @@
     "tabs",
     "activeTab",
     "webNavigation",
+    "downloads",
     "notifications"
   ],
   "host_permissions": [

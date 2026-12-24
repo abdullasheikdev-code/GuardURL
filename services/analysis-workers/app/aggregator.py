@@ -28,7 +28,7 @@ _ML_FEATURES_ROOT = Path(__file__).resolve().parents[3] / "ml" / "features"
 if _ML_FEATURES_ROOT.exists() and str(_ML_FEATURES_ROOT) not in sys.path:
     sys.path.insert(0, str(_ML_FEATURES_ROOT))
 
-from guardurl_features.risk_engine import normalize_unified_verdict  # noqa: E402
+from guardurl_features.risk_engine import classify_risk_tier, normalize_unified_verdict  # noqa: E402
 
 RULE_VERSION = "aggregator-rules-2.0"
 SCHEMA_VERSION = "1.0.0"
@@ -370,6 +370,34 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
         elif sig_id == "domain_very_new":
             # Contextual caution alone; escalates when corroborated or base risk elevated
             weight = SIGNAL_WEIGHTS["high"] if corroborating_risk_count >= 1 else 0.06
+        elif sig_id == "tls_fresh":
+            # Short-lived CAs (e.g. Let's Encrypt 90-day certs) routinely rotate every ~60d.
+            # Never apply tls_fresh penalty alone; only flag when corroborated by domain <30d or other risk cues.
+            tls_corroborators = sum(
+                1
+                for other in findings
+                if other["signal_id"] != "tls_fresh"
+                and (
+                    other["signal_id"] in {"domain_very_new", "tls_untrusted", "tls_expired", "tls_hostname_mismatch"}
+                    or other["severity"] in {"critical", "high", "medium"}
+                )
+            )
+            if base_prob >= 0.40 or brand is not None or confirmed_malicious_intel:
+                tls_corroborators += 1
+            if tls_corroborators >= 1:
+                weight = SIGNAL_WEIGHTS["medium"]
+                if "short-lived" not in f["detail"].lower():
+                    f["detail"] = (
+                        f"{f['detail']} Weighted (+8.0 pts) only because other suspicious indicators or new domain age corroborated it."
+                    )
+            else:
+                weight = 0.0
+                f["severity"] = "info"
+                f["title"] = "Recent TLS certificate renewal (routine)"
+                f["detail"] = (
+                    "Recently issued TLS certificate carries +0.0 risk penalty alone "
+                    "(standard 90-day CA renewals such as Let's Encrypt are normal for legitimate sites)."
+                )
         elif sig_id == "brand_impersonation":
             weight = BRAND_IMPERSONATION_WEIGHT
         else:
@@ -420,13 +448,26 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
         who_s = str((enr_dict.get("whois") or {}).get("status", "skipped")).lower()
         red_s = str((enr_dict.get("redirects") or {}).get("status", "NOT_CHECKED")).upper()
         ti_d = intel_block if isinstance(intel_block, dict) else {}
-        ti_checked = bool(ti_d.get("providers_checked"))
+        ti_checked_list = list(ti_d.get("providers_checked") or [])
+        ti_unavail_list = list(ti_d.get("providers_unavailable") or [])
+        if ti_d.get("confirmed_malicious"):
+            ti_status_fallback = "DETECTED"
+        elif not ti_checked_list:
+            ti_status_fallback = "UNAVAILABLE"
+        elif ti_unavail_list and len(ti_checked_list) <= len(ti_unavail_list):
+            ti_status_fallback = "PARTIAL"
+        else:
+            ti_status_fallback = "PASSED"
+
         raw_checks = {
             "dns": {"status": "BLOCKED" if dns_s == "blocked" else ("PASSED" if dns_s == "ok" else ("FAILED" if dns_s == "failed" else "NOT_CHECKED"))},
-            "tls": {"status": "PASSED" if tls_s == "ok" and tls_d.get("verified", True) else ("DETECTED" if tls_s == "ok" else ("FAILED" if tls_s == "failed" else "NOT_CHECKED"))},
+            "tls": {
+                "status": "PASSED" if tls_s == "ok" and tls_d.get("verified", True) else ("DETECTED" if tls_s == "ok" else ("FAILED" if tls_s == "failed" else "NOT_CHECKED")),
+                "error_kind": tls_d.get("error_kind"),
+            },
             "domain_registration": {"status": "PASSED" if who_s == "ok" else ("UNAVAILABLE" if who_s == "unavailable" else "NOT_CHECKED")},
             "redirect_chain": {"status": red_s},
-            "threat_intelligence": {"status": "DETECTED" if ti_d.get("confirmed_malicious") else ("PASSED" if ti_checked else "UNAVAILABLE")},
+            "threat_intelligence": {"status": ti_status_fallback},
         }
 
     lex = ctx.lexical_features or {}
@@ -438,9 +479,17 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
         and float(lex.get("suspicious_keyword_count", 0)) == 0.0
     )
     age_days = (enr_dict.get("whois") or {}).get("domain_age_days")
-    core_transport_and_intel_passed = bool(raw_checks) and all(
-        str((raw_checks.get(k) or {}).get("status", "")).upper() == "PASSED"
-        for k in ("dns", "tls", "redirect_chain", "threat_intelligence")
+    ti_status_upper = str((raw_checks.get("threat_intelligence") or {}).get("status", "")).upper() if raw_checks else ""
+    ti_checked_ok = bool((intel_block or {}).get("providers_checked")) if isinstance(intel_block, dict) else False
+    core_transport_and_intel_passed = bool(raw_checks) and (
+        all(
+            str((raw_checks.get(k) or {}).get("status", "")).upper() == "PASSED"
+            for k in ("dns", "tls", "redirect_chain")
+        )
+        and (
+            ti_status_upper == "PASSED"
+            or (ti_status_upper == "PARTIAL" and ti_checked_ok and not confirmed_malicious_intel)
+        )
     )
     reg_check_status = str((raw_checks.get("domain_registration") or {}).get("status", "")).upper() if raw_checks else ""
     reg_clean_for_recon = (
@@ -458,7 +507,12 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
         and 0.20 <= base_prob <= 0.65
         and score > 0.16
     ):
-        target_score = 0.14 if reg_check_status == "PASSED" else 0.16
+        if ti_status_upper == "PASSED" and reg_check_status == "PASSED":
+            target_score = 0.14
+        elif reg_check_status == "PASSED":
+            target_score = 0.16
+        else:
+            target_score = 0.18
         recon_delta = round(target_score - score, 4)
         score = target_score
         adjustments.append(
@@ -466,13 +520,13 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
                 "source": "deep_verification_reconciliation",
                 "id": "deep_verification_reconciled",
                 "delta": recon_delta,
-                "confidence": 88 if reg_check_status == "PASSED" else 72,
+                "confidence": 88 if (ti_status_upper == "PASSED" and reg_check_status == "PASSED") else 72,
             }
         )
         age_note = f"{age_days}-day registered domain, " if isinstance(age_days, int) else ""
         why_parts.append(
             f"Deep verification proved live DNS, valid TLS, {age_note}"
-            "clean redirects/HTML, and active threat feeds; lexical TLD heuristic prior superseded "
+            "clean redirects/HTML, and active threat feeds with zero matches; lexical TLD/subdomain prior superseded "
             f"({round(recon_delta * 100.0, 1)} pts)."
         )
 
@@ -550,12 +604,19 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
         "unified_verdict": unified["unified_verdict"],
         "verdict_reason": unified["verdict_reason"],
         "classification": classification,
+        "risk_tier": unified.get("risk_tier") or classify_risk_tier(threat_risk_score)["risk_tier"],
+        "risk_tier_label": unified.get("risk_tier_label") or classify_risk_tier(threat_risk_score)["risk_tier_label"],
         "risk_score": round(score, 6),
         "threat_risk_score": threat_risk_score,
         "model_probability": round(base_prob, 6) if ctx.model_calibrated else None,
         "detection_confidence": detection_confidence,
         "evidence_confidence": unified["evidence_confidence"],
         "verification_coverage": unified["verification_coverage"],
+        "infra_checks_completed": unified.get("infra_checks_completed", 0),
+        "infra_checks_total": unified.get("infra_checks_total", 4),
+        "threat_feeds_checked": unified.get("threat_feeds_checked", 0),
+        "threat_feeds_total": unified.get("threat_feeds_total", 0),
+        "threat_feeds_pct": unified.get("threat_feeds_pct", 0),
         "confidence_explanation": unified["confidence_explanation"],
         "checks_completed": unified["checks_completed"],
         "checks_unavailable": unified["checks_unavailable"],
@@ -574,6 +635,11 @@ def decide(ctx: ScanContext, *, bands: RiskBandConfig = DEFAULT_BANDS) -> dict[s
             "detection_confidence": detection_confidence,
             "evidence_confidence": unified["evidence_confidence"],
             "verification_coverage": unified["verification_coverage"],
+            "infra_checks_completed": unified.get("infra_checks_completed", 0),
+            "infra_checks_total": unified.get("infra_checks_total", 4),
+            "threat_feeds_checked": unified.get("threat_feeds_checked", 0),
+            "threat_feeds_total": unified.get("threat_feeds_total", 0),
+            "threat_feeds_pct": unified.get("threat_feeds_pct", 0),
             "confidence_explanation": unified["confidence_explanation"],
             "classification": classification,
             "risk_band": risk_band,

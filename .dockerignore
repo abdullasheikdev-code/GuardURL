@@ -1,0 +1,41 @@
+# Git & local caches
+.git/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+**/__pycache__/
+*.py[cod]
+*.tsbuildinfo
+
+# Local virtualenvs & node_modules (containers build clean installs)
+.venv/
+ml/.venv/
+services/**/.venv/
+tests/.venv/
+**/node_modules/
+apps/web-dashboard/.next/
+apps/web-dashboard/out/
+services/control-plane/target/
+services/realtime-service/dist/
+
+# Secrets (never bake into images)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+
+# Large training dumps, MLflow logs & DVC cache (keep exported models + snapshot feeds)
+.dvc/
+.dvc-remote/
+mlruns/
+mlartifacts/
+mlflow.db*
+ml/data/processed/*.parquet
+ml/data/raw/*.csv
+ml/data/raw/*.csv.gz
+ml/data/raw/*.jsonl
+ml/models/ensemble_bundle.joblib
+tests/

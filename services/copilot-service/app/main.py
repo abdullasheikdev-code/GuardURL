@@ -52,6 +52,8 @@ class CopilotAskRequest(BaseModel):
     verdict: str | None = Field(default=None, max_length=64)
     risk_score: float | None = Field(default=None, ge=0.0, le=1.0)
     signals: list[str] = Field(default_factory=list, max_length=12)
+    scan_id: str | None = Field(default=None, max_length=64)
+    scan_evidence: dict[str, Any] | None = Field(default=None)
 
 
 @app.get("/healthz")
@@ -96,6 +98,17 @@ def ask_copilot(
         verdict=req.verdict,
         risk_score=req.risk_score,
         signals=req.signals,
+        scan_id=req.scan_id,
+        scan_evidence=req.scan_evidence,
     )
     result["tenant_slug"] = principal.tenant_slug
     return result
+
+
+@app.post("/v1/copilot/investigate")
+def investigate_evidence(
+    req: CopilotAskRequest,
+    principal: CopilotPrincipal = Depends(verify_bearer_token),
+) -> dict[str, Any]:
+    """Generate a structured, evidence-grounded SOC investigation dossier (advisory only)."""
+    return ask_copilot(req, principal)

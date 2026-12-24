@@ -11,6 +11,7 @@ import { MlObservatoryView } from "@/components/MlObservatoryView";
 import { Navbar, type ActiveTab } from "@/components/Navbar";
 import { SecurityCopilotView } from "@/components/SecurityCopilotView";
 import { SiteFooter } from "@/components/SiteFooter";
+import { ThreatHubView } from "@/components/ThreatHubView";
 import { UrlScannerView } from "@/components/UrlScannerView";
 import {
   bootstrapOrRestoreSession,
@@ -29,6 +30,7 @@ function parseTabParam(raw: string | null): ActiveTab {
     raw === "scanner" ||
     raw === "live" ||
     raw === "copilot" ||
+    raw === "intel" ||
     raw === "governance" ||
     raw === "observatory" ||
     raw === "infra"
@@ -53,6 +55,7 @@ function HomePageContent() {
   const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
   const [rateLimitRemaining, setRateLimitRemaining] = useState<number | null>(null);
   const [protectionOnline, setProtectionOnline] = useState<boolean>(false);
+  const [externalScanUrl, setExternalScanUrl] = useState<string | null>(null);
 
   useEffect(() => {
     setActiveTab(parseTabParam(tabQuery));
@@ -188,6 +191,8 @@ function HomePageContent() {
           <UrlScannerView
             overview={overview}
             session={session}
+            externalUrl={externalScanUrl}
+            onConsumedExternalUrl={() => setExternalScanUrl(null)}
             onRateLimitUpdate={setRateLimitRemaining}
             onOpenAuth={() => {
               setAuthModalOpen(true);
@@ -201,7 +206,10 @@ function HomePageContent() {
             onOpenAuth={() => {
               setAuthModalOpen(true);
             }}
-            onGoToScanner={() => {
+            onGoToScanner={(targetUrl) => {
+              if (targetUrl) {
+                setExternalScanUrl(targetUrl);
+              }
               handleTabChange("scanner");
             }}
           />
@@ -209,6 +217,15 @@ function HomePageContent() {
 
         {overview && activeTab === "copilot" && (
           <SecurityCopilotView
+            session={session}
+            onOpenAuth={() => {
+              setAuthModalOpen(true);
+            }}
+          />
+        )}
+
+        {overview && activeTab === "intel" && (
+          <ThreatHubView
             session={session}
             onOpenAuth={() => {
               setAuthModalOpen(true);

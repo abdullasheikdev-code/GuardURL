@@ -44,7 +44,9 @@ export class TenantVerdictHub {
    */
   broadcast(event: UrlVerdictFinalEvent): void {
     const list = this.historyByTenant.get(event.tenant_id) ?? [];
-    const deduped = list.filter((item) => item.event_id !== event.event_id);
+    const deduped = list.filter(
+      (item) => item.event_id !== event.event_id && item.scan_id !== event.scan_id,
+    );
     deduped.unshift(event);
     if (deduped.length > this.historyLimit) {
       deduped.length = this.historyLimit;

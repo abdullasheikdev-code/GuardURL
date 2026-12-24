@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { ThreatCinemaStudio } from "@/components/ThreatCinemaStudio";
 import { DeepAnalysisPanel, type DeepScanResponse } from "@/components/DeepAnalysisPanel";
+import { deriveConnectionType, getRiskTierMeta } from "@/lib/riskTiers";
 import type {
   AuthSessionResponse,
   FastPathScanResponse,
@@ -35,6 +36,8 @@ import type {
 interface UrlScannerViewProps {
   overview: OverviewPayload;
   session: AuthSessionResponse | null;
+  externalUrl?: string | null;
+  onConsumedExternalUrl?: () => void;
   onRateLimitUpdate: (remaining: number | null) => void;
   onOpenAuth: () => void;
 }
@@ -143,6 +146,11 @@ function verdictSummary(
         ? "SUSPICIOUS"
         : "VERIFICATION_INCOMPLETE");
 
+  const riskScore100 =
+    deepResult?.threat_risk_score ??
+    (result ? (result.threat_risk_score ?? Math.round(result.calibrated_prob * 100)) : 0);
+  const tierMeta = getRiskTierMeta(riskScore100, { unifiedVerdict: unified });
+
   if (unified === "BLOCKED") {
     return {
       badge: "PROTECTED · THREAT BLOCKED",
@@ -157,8 +165,9 @@ function verdictSummary(
             : "Detected strong phishing, impersonation, or prohibited internal network indicators — blocked safely."),
       cardClass: "border-rose-200 bg-gradient-to-br from-rose-50/90 via-white to-white",
       badgeClass: "bg-rose-600 text-white",
-      accentStroke: "#e11d48",
-      severityLabel: "Critical Risk",
+      accentStroke: tierMeta.accentStroke,
+      severityLabel: tierMeta.label,
+      isProvisional: false,
       Icon: ShieldAlert,
     };
   }
@@ -173,8 +182,9 @@ function verdictSummary(
         "All required live DNS, TLS certificate, domain registration, redirect, and active threat-intel checks passed with low risk.",
       cardClass: "border-emerald-200 bg-gradient-to-br from-emerald-50/90 via-white to-white",
       badgeClass: "bg-emerald-700 text-white",
-      accentStroke: "#059669",
-      severityLabel: "Low Risk",
+      accentStroke: tierMeta.accentStroke,
+      severityLabel: tierMeta.label,
+      isProvisional: false,
       Icon: ShieldCheck,
     };
   }
@@ -189,8 +199,9 @@ function verdictSummary(
         "Mixed or unverified destination signals detected. Treat login prompts cautiously until verified by your security team.",
       cardClass: "border-amber-200 bg-gradient-to-br from-amber-50/90 via-white to-white",
       badgeClass: "bg-amber-500 text-slate-950",
-      accentStroke: "#d97706",
-      severityLabel: "Elevated Risk",
+      accentStroke: tierMeta.accentStroke,
+      severityLabel: tierMeta.label,
+      isProvisional: false,
       Icon: AlertTriangle,
     };
   }
@@ -204,8 +215,9 @@ function verdictSummary(
       "Required live DNS, TLS certificate, domain registration, redirect, or threat-intel verification is incomplete. Missing checks are never treated as proof of safety.",
     cardClass: "border-slate-300 bg-gradient-to-br from-slate-50 via-white to-white",
     badgeClass: "bg-slate-700 text-white",
-    accentStroke: "#475569",
-    severityLabel: "Unverified",
+    accentStroke: tierMeta.accentStroke,
+    severityLabel: tierMeta.label,
+    isProvisional: true,
     Icon: AlertTriangle,
   };
 }
@@ -228,8 +240,8 @@ function buildEvidenceDrivers(
 
   if (scan.verdict === "ALLOW" && scan.trusted_root_domain) {
     evidence.push({
-      title: "Trusted Platform Domain (Lexical Screening)",
-      detail: `Matched reputable HTTPS platform (${scan.normalized_host}). Live TLS, RDAP, redirect, and feed verification confirms operational safety.`,
+      title: "Verified Platform Domain (Explicit Allowlist)",
+      detail: `Matched explicit verified-platform allowlist (${scan.normalized_host}). Live DNS, TLS certificate, RDAP, and threat feeds are audited in Deep Verification below.`,
       severity: "safe",
     });
     if (scan.redirect_unwrapped && scan.wrapper_host) {
@@ -313,8 +325,8 @@ function buildEvidenceDrivers(
 
   if (evidence.length === 0) {
     evidence.push({
-      title: "Standard Domain Structure Verified",
-      detail: "No deceptive subdomains, numeric IP hosting, or credential-bait keywords detected.",
+      title: "No Lexical Phishing Cues Flagged",
+      detail: "No deceptive subdomains, numeric IP hosting, or credential-bait keywords detected in URL structure. Live verification required to confirm transport safety.",
       severity: "safe",
     });
   }
@@ -425,6 +437,8 @@ const INITIAL_URL =
 export function UrlScannerView({
   overview,
   session,
+  externalUrl,
+  onConsumedExternalUrl,
   onRateLimitUpdate,
   onOpenAuth,
 }: UrlScannerViewProps) {
@@ -483,6 +497,7 @@ export function UrlScannerView({
         : `https://${rawTrimmed.replace(/^\/+/, "")}`;
       setLoading(true);
       setDeepResult(null);
+      setShapInspect(null);
       setErrorStatus(null);
       setFeedbackMsg(null);
       try {
@@ -537,20 +552,40 @@ export function UrlScannerView({
         }
 
         if (session?.access_token) {
-          const schemaVerdict =
-            fpData.verdict === "BLOCK"
-              ? fpData.calibrated_prob >= 0.9
-                ? "PHISHING"
-                : "MALICIOUS"
+          const unifiedVerdict: UnifiedVerdict =
+            fpData.unified_verdict ??
+            (fpData.verdict === "BLOCK"
+              ? "BLOCKED"
               : fpData.verdict === "UNCERTAIN_SLOW_PATH"
                 ? "SUSPICIOUS"
-                : "BENIGN";
+                : "VERIFICATION_INCOMPLETE");
+          const schemaVerdict =
+            unifiedVerdict === "BLOCKED"
+              ? fpData.calibrated_prob >= 0.9 || fpData.brand_risk_tier === "high"
+                ? "PHISHING"
+                : "MALICIOUS"
+              : unifiedVerdict === "SUSPICIOUS"
+                ? "SUSPICIOUS"
+                : unifiedVerdict === "SAFE_TO_VISIT"
+                  ? "BENIGN"
+                  : "UNKNOWN";
+          const risk100 = fpData.threat_risk_score ?? Math.round(fpData.calibrated_prob * 100);
+          const tierMeta = getRiskTierMeta(risk100, { unifiedVerdict });
           const topFeatures = (sData?.top_shap_contributions ?? []).slice(0, 8).map((item) => ({
             feature: item.feature,
+            label: item.description || item.feature,
             value: item.value,
             contribution: item.shap_value,
             direction: item.direction === "malicious" ? "raises_risk" : "lowers_risk",
           }));
+          const recommendedAction =
+            unifiedVerdict === "BLOCKED"
+              ? "BLOCK_AND_QUARANTINE"
+              : unifiedVerdict === "SUSPICIOUS"
+                ? "SOC_ANALYST_TRIAGE"
+                : unifiedVerdict === "SAFE_TO_VISIT"
+                  ? "ALLOW_AND_MONITOR"
+                  : "AWAITING_DEEP_VERIFICATION";
           const liveEvent = {
             schema_version: "1.0.0",
             event_id:
@@ -565,11 +600,39 @@ export function UrlScannerView({
             raw_url: sanitizeUrlForPublish(fpData.normalized_url),
             normalized_host: fpData.normalized_host,
             verdict: schemaVerdict,
-            risk_score: Number(fpData.calibrated_prob.toFixed(6)),
+            risk_score: Number((risk100 / 100).toFixed(6)),
             scan_stage: "FINAL",
             lexical_features: fpData.lexical_features ?? {},
-            enrichment_data: { cache_tier: fpData.cache_tier },
-            shap_explanation: { top_features: topFeatures },
+            enrichment_data: {
+              stage: "FAST_PATH",
+              cache_tier: fpData.cache_tier,
+              unified_verdict: unifiedVerdict,
+              risk_tier_label: tierMeta.label,
+              threat_risk_score: risk100,
+              verdict_reason:
+                fpData.verdict_reason ??
+                sData?.verdict_reason ??
+                fpData.safeguard_note ??
+                "Fast lexical screening completed; awaiting live deep verification.",
+              evidence_confidence: fpData.evidence_confidence ?? sData?.evidence_confidence ?? null,
+              verification_coverage: fpData.verification_coverage ?? sData?.verification_coverage ?? 20,
+              confidence_explanation:
+                fpData.confidence_explanation ?? sData?.confidence_explanation ?? null,
+              trusted_root_domain: Boolean(fpData.trusted_root_domain),
+              brand_risk_tier: fpData.brand_risk_tier ?? "none",
+              redirect_unwrapped: Boolean(fpData.redirect_unwrapped),
+              wrapper_host: fpData.wrapper_host ?? null,
+              is_prohibited_internal: Boolean(fpData.is_prohibited_internal),
+              policy_override: fpData.policy_override ?? null,
+              recommended_action: recommendedAction,
+              latency_ms: fpData.latency_ms?.total ?? null,
+              detection_layers: (sData?.detection_layers ?? []).slice(0, 12),
+            },
+            shap_explanation: {
+              top_features: topFeatures,
+              base_value: sData?.shap_base_value ?? null,
+              model_version: String(fpData.model_version ?? "1.0.0"),
+            },
             screenshot_s3_key: null,
             matched_brand: null,
           };
@@ -595,12 +658,131 @@ export function UrlScannerView({
     [onRateLimitUpdate, refreshTelemetryAndPolicies, session?.access_token],
   );
 
+  const didInitRef = useRef<boolean>(false);
+
   useEffect(() => {
+    if (externalUrl && externalUrl.trim()) {
+      didInitRef.current = true;
+      setUrlInput(externalUrl.trim());
+      if (session && session.principal.scopes.includes("scan:write")) {
+        void runScan(externalUrl.trim());
+      }
+      onConsumedExternalUrl?.();
+      return;
+    }
+    if (didInitRef.current) return;
+    didInitRef.current = true;
     void refreshTelemetryAndPolicies();
     if (session && session.principal.scopes.includes("scan:write")) {
       void runScan(INITIAL_URL);
     }
-  }, [refreshTelemetryAndPolicies, runScan, session]);
+  }, [externalUrl, onConsumedExternalUrl, refreshTelemetryAndPolicies, runScan, session]);
+
+  const handleDeepAnalysisComplete = useCallback(
+    (deep: DeepScanResponse) => {
+      setDeepResult(deep);
+      if (!session?.access_token || !fastResult || deep.deep_pending) return;
+
+      const unifiedVerdict: UnifiedVerdict =
+        deep.unified_verdict ??
+        (deep.final_verdict === "PHISHING" || deep.final_verdict === "MALICIOUS"
+          ? "BLOCKED"
+          : deep.final_verdict === "SUSPICIOUS"
+            ? "SUSPICIOUS"
+            : "VERIFICATION_INCOMPLETE");
+      const risk100 = deep.threat_risk_score ?? Math.round((deep.final_risk_score ?? 0) * 100);
+      const tierMeta = getRiskTierMeta(risk100, { unifiedVerdict });
+      const matchingShap =
+        shapInspect && shapInspect.url_hash === fastResult.url_hash ? shapInspect : null;
+      const topFeatures = (matchingShap?.top_shap_contributions ?? []).slice(0, 8).map((item) => ({
+        feature: item.feature,
+        label: item.description || item.feature,
+        value: item.value,
+        contribution: item.shap_value,
+        direction: item.direction === "malicious" ? "raises_risk" : "lowers_risk",
+      }));
+      const recommendedAction =
+        unifiedVerdict === "BLOCKED"
+          ? "BLOCK_AND_QUARANTINE"
+          : unifiedVerdict === "SUSPICIOUS"
+            ? "SOC_ANALYST_TRIAGE"
+            : unifiedVerdict === "SAFE_TO_VISIT"
+              ? "ALLOW_AND_MONITOR"
+              : "VERIFY_EXTERNAL_CHECKS";
+
+      const upgradedEvent = {
+        schema_version: "1.0.0",
+        event_id:
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${fastResult.scan_id}-deep`,
+        tenant_id: fastResult.tenant_id,
+        url_hash: fastResult.url_hash,
+        occurred_at: new Date().toISOString(),
+        trace_id: fastResult.trace_id,
+        scan_id: fastResult.scan_id,
+        raw_url: sanitizeUrlForPublish(deep.normalized_url ?? fastResult.normalized_url),
+        normalized_host: deep.host || fastResult.normalized_host,
+        verdict: deep.final_verdict,
+        risk_score: Number((risk100 / 100).toFixed(6)),
+        scan_stage: "FINAL",
+        lexical_features: fastResult.lexical_features ?? {},
+        enrichment_data: {
+          stage: "DEEP_ANALYSIS",
+          cache_tier: fastResult.cache_tier,
+          unified_verdict: unifiedVerdict,
+          risk_tier_label: tierMeta.label,
+          threat_risk_score: risk100,
+          model_probability: deep.model_probability ?? fastResult.calibrated_prob,
+          verdict_reason: deep.verdict_reason ?? deep.score_diff?.why_changed ?? "",
+          evidence_confidence: deep.evidence_confidence ?? deep.detection_confidence ?? null,
+          verification_coverage: deep.verification_coverage ?? null,
+          confidence_explanation: deep.confidence_explanation ?? null,
+          infra_checks_completed: deep.infra_checks_completed ?? null,
+          infra_checks_total: deep.infra_checks_total ?? 4,
+          threat_feeds_checked: deep.threat_feeds_checked ?? null,
+          threat_feeds_total: deep.threat_feeds_total ?? null,
+          threat_feeds_pct: deep.threat_feeds_pct ?? null,
+          checks: deep.checks ?? null,
+          dns: deep.enrichment?.dns ?? null,
+          tls: deep.enrichment?.tls ?? null,
+          whois: deep.enrichment?.whois ?? null,
+          redirects: deep.enrichment?.redirects ?? null,
+          threat_intel_providers: (deep.threat_intel?.providers ?? []).slice(0, 10),
+          signals: (deep.enrichment?.signals ?? []).slice(0, 12),
+          score_diff: deep.score_diff ?? null,
+          trusted_root_domain: Boolean(fastResult.trusted_root_domain),
+          brand_risk_tier: fastResult.brand_risk_tier ?? "none",
+          redirect_unwrapped: Boolean(deep.redirect_unwrapped ?? fastResult.redirect_unwrapped),
+          wrapper_host: deep.wrapper_host ?? fastResult.wrapper_host ?? null,
+          is_prohibited_internal: Boolean(deep.is_prohibited_internal ?? fastResult.is_prohibited_internal),
+          recommended_action: recommendedAction,
+          latency_ms: deep.analysis_ms ?? null,
+          detection_layers: (
+            deep.detection_layers ??
+            matchingShap?.detection_layers ??
+            []
+          ).slice(0, 12),
+        },
+        shap_explanation: {
+          top_features: topFeatures,
+          base_value: matchingShap?.shap_base_value ?? null,
+          model_version: String(deep.model_version ?? fastResult.model_version ?? "1.0.0"),
+        },
+        screenshot_s3_key: null,
+        matched_brand: null,
+      };
+      void fetch("/realtime/api/v1/publish", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify(upgradedEvent),
+      }).catch(() => {});
+    },
+    [fastResult, session?.access_token, shapInspect],
+  );
 
   const handleSavePolicy = async (hostToSave: string, action: "ALLOW" | "BLOCK") => {
     if (!session || !hostToSave.trim()) return;
@@ -962,17 +1144,36 @@ export function UrlScannerView({
                   accentStroke={vInfo.accentStroke}
                   severityLabel={vInfo.severityLabel}
                 />
+                {vInfo.isProvisional && (
+                  <p className="mt-1.5 text-center text-[11px] font-medium text-slate-600">
+                    Preliminary score until required live checks &amp; threat feeds respond.
+                  </p>
+                )}
               </div>
 
               <div className="mt-4 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
-                <div className="min-w-0 rounded-xl border border-slate-200/80 bg-white p-2.5">
-                  <div className="text-[10px] font-semibold text-slate-400">Connection Type</div>
-                  <div className="mt-0.5 break-words font-bold text-[#062116]">
-                    {fastResult.normalized_url.startsWith("https://")
-                      ? "Encrypted HTTPS"
-                      : "Unencrypted HTTP"}
-                  </div>
-                </div>
+                {(() => {
+                  const connInfo = deriveConnectionType(
+                    fastResult.normalized_url,
+                    deepResult?.enrichment?.tls,
+                  );
+                  const connTextClass =
+                    connInfo.tone === "danger"
+                      ? "text-rose-700"
+                      : connInfo.tone === "warn"
+                        ? "text-amber-700"
+                        : connInfo.tone === "safe"
+                          ? "text-emerald-800"
+                          : "text-slate-700";
+                  return (
+                    <div className="min-w-0 rounded-xl border border-slate-200/80 bg-white p-2.5">
+                      <div className="text-[10px] font-semibold text-slate-400">Connection Type</div>
+                      <div className={`mt-0.5 break-words font-bold ${connTextClass}`}>
+                        {connInfo.label}
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div className="min-w-0 rounded-xl border border-slate-200/80 bg-white p-2.5">
                   <div className="text-[10px] font-semibold text-slate-400">Subdomain Levels</div>
                   <div className="mt-0.5 break-words font-bold text-[#062116]">
@@ -1005,6 +1206,15 @@ export function UrlScannerView({
                   <div className="mt-0.5 break-words font-bold text-[#062116]">
                     {verificationCoverage100 !== null ? `${String(verificationCoverage100)}%` : "N/A"}
                   </div>
+                  {deepResult &&
+                    typeof deepResult.infra_checks_completed === "number" &&
+                    typeof deepResult.threat_feeds_checked === "number" && (
+                      <div className="mt-0.5 text-[10px] font-medium text-slate-500">
+                        Infra {String(deepResult.infra_checks_completed)}/{String(deepResult.infra_checks_total ?? 4)} · Feeds{" "}
+                        {String(deepResult.threat_feeds_checked)}/{String(deepResult.threat_feeds_total ?? 6)} (
+                        {String(deepResult.threat_feeds_pct ?? 0)}%)
+                      </div>
+                    )}
                 </div>
               </div>
             </div>
@@ -1020,7 +1230,7 @@ export function UrlScannerView({
           accessToken={session?.access_token}
           autoRun={Boolean(session?.access_token && session.principal.role !== "VIEWER")}
           onStatusChange={setDeepRunning}
-          onAnalysisComplete={setDeepResult}
+          onAnalysisComplete={handleDeepAnalysisComplete}
         />
       )}
 

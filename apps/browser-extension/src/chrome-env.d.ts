@@ -42,4 +42,24 @@ declare namespace chrome {
       ): void;
     };
   }
+  namespace downloads {
+    interface DownloadItem {
+      id: number;
+      url?: string;
+      finalUrl?: string;
+      filename?: string;
+    }
+    function cancel(downloadId: number): Promise<void>;
+    const onCreated: {
+      addListener(callback: (item: DownloadItem) => void): void;
+    };
+  }
+  namespace notifications {
+    function create(options: {
+      type: string;
+      iconUrl: string;
+      title: string;
+      message: string;
+    }): Promise<string>;
+  }
 }

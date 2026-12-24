@@ -15,6 +15,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .auth import sanitize_url
+from .evidence_loader import extract_grounded_facts, fetch_scan_record_rls, sanitize_untrusted_text
+from .report_builder import build_investigation_dossier
 from .retriever import HybridCopilotRetriever
 
 _INJECTION_PATTERNS = re.compile(
@@ -65,7 +67,19 @@ def run_investigation_graph(
     verdict: str | None = None,
     risk_score: float | None = None,
     signals: list[str] | None = None,
+    scan_id: str | None = None,
+    scan_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    db_record = fetch_scan_record_rls(tenant_id=tenant_id, scan_id=scan_id) if scan_id else None
+    merged_evidence = dict(scan_evidence or {})
+    if db_record:
+        target_url = target_url or db_record.get("raw_url")
+        verdict = verdict or db_record.get("verdict")
+        if risk_score is None:
+            risk_score = db_record.get("risk_score")
+        merged_evidence.setdefault("enrichment_data", db_record.get("enrichment_data"))
+        merged_evidence.setdefault("shap_explanation", db_record.get("shap_explanation"))
+
     state = InvestigationState(
         tenant_id=tenant_id,
         question=_sanitize_untrusted_text(question)[:2000],
@@ -150,27 +164,52 @@ def run_investigation_graph(
     else:
         state.checklist = seen_steps[:5]
 
+    grounded = extract_grounded_facts(
+        target_url=state.target_url,
+        enrichment_data=merged_evidence.get("enrichment_data"),
+        shap_explanation=merged_evidence.get("shap_explanation"),
+        vision_result=merged_evidence.get("vision_result"),
+        behavioral_result=merged_evidence.get("behavioral_result"),
+        graph_context=merged_evidence.get("graph_context"),
+    )
+    if grounded["claims"]:
+        evidence_summary = " ".join(c["detail"] for c in grounded["claims"][:3])
+        state.explanation = f"{state.explanation} Verified scan evidence: {evidence_summary}"
+
+    citations = [
+        {
+            "technique_id": doc["technique_id"],
+            "title": doc["title"],
+            "relevance": doc["similarity"],
+            "summary": doc["summary"],
+        }
+        for doc in state.intel_matches
+    ]
+    dossier = build_investigation_dossier(
+        target_url=state.target_url,
+        verdict=state.verdict,
+        risk_score=state.risk_score,
+        grounded_evidence=grounded,
+        citations=citations,
+        recommended_actions=state.checklist,
+    )
+
     return {
         "advisory_only": True,
         "overrides_verdict": False,
         "intent": state.intent,
         "headline": state.headline,
-        "plain_answer": state.explanation,
+        "plain_answer": sanitize_untrusted_text(state.explanation, max_len=2400),
         "recommended_checklist": state.checklist,
-        "citations": [
-            {
-                "technique_id": doc["technique_id"],
-                "title": doc["title"],
-                "relevance": doc["similarity"],
-                "summary": doc["summary"],
-            }
-            for doc in state.intel_matches
-        ],
+        "citations": citations,
         "tenant_history": state.tenant_history,
+        "grounded_evidence": grounded,
+        "investigation_dossier": dossier,
         "graph_trace": [
             "classify_intent",
+            "load_rls_and_scan_evidence",
             "retrieve_mitre_knowledge",
             "query_tenant_scan_history",
-            "synthesize_non_overriding_advisory",
+            "synthesize_non_overriding_dossier",
         ],
     }

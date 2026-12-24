@@ -8,6 +8,7 @@ Every probe:
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -19,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -33,10 +34,16 @@ from .ssrf import (
     assert_public_host,
     connect_pinned_public,
     default_resolver,
+    doh_get_json,
 )
-from .threat_intel import HttpTransport, default_http_transport, query_threat_intelligence
+from .threat_intel import (
+    FeodoTrackerProvider,
+    HttpTransport,
+    default_http_transport,
+    query_threat_intelligence,
+)
 
-PROBE_TIMEOUT_SECONDS = 4.0
+PROBE_TIMEOUT_SECONDS = 2.0
 _EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
 
 WhoisClient = Callable[[str, str], str]  # (server, query) -> raw text
@@ -54,29 +61,21 @@ def _now_iso() -> str:
 
 # --------------------------------------------------------------------------------------- DNS
 _DNS_TTL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_TLS_TTL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _RDAP_TTL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_REDIRECT_TTL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def _default_doh_record_lookup(domain: str, rtype: str) -> dict[str, Any]:
-    """Query DNS record types via DoH (enabled by default unless GUARDURL_ENABLE_DOH=false)."""
+    """Query DNS record types via warm keep-alive DoH (~65-140ms) with Cloudflare fallback."""
     if os.environ.get("GUARDURL_ENABLE_DOH", "true").strip().lower() == "false":
         return {"status": "NOT_CHECKED", "records": []}
-    endpoints = (
-        f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(domain)}&type={urllib.parse.quote(rtype)}",
-        f"https://dns.google/resolve?name={urllib.parse.quote(domain)}&type={urllib.parse.quote(rtype)}",
-    )
     payload: dict[str, Any] | None = None
-    for endpoint in endpoints:
-        req = urllib.request.Request(
-            endpoint,
-            headers={"Accept": "application/dns-json", "User-Agent": "GuardURL-DNS/1.0"},
-            method="GET",
-        )
+    for host_hdr, path_prefix in (("dns.google", "/resolve"), ("cloudflare-dns.com", "/dns-query")):
         try:
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
-                payload = json.loads(resp.read(64_000).decode("utf-8"))
+            payload = doh_get_json(host_hdr, path_prefix, domain, rtype, timeout=0.9)
             break
-        except (TimeoutError, OSError, ValueError):
+        except (TimeoutError, OSError, http.client.HTTPException, ValueError):
             continue
     if payload is None:
         return {"status": "UNAVAILABLE", "records": []}
@@ -136,12 +135,17 @@ def probe_dns(
     )
     if run_extra:
         rtypes = ("MX", "NS", "TXT", "CNAME", "SOA")
-        with ThreadPoolExecutor(max_workers=len(rtypes)) as pool:
-            futs = {rt: pool.submit(record_resolver, clean, rt) for rt in rtypes}
+        pool = ThreadPoolExecutor(max_workers=len(rtypes))
+        futs = {rt: pool.submit(record_resolver, clean, rt) for rt in rtypes}
+        try:
+            done_set, _ = wait(futs.values(), timeout=1.5)
             for rtype, fut in futs.items():
-                try:
-                    rec = fut.result(timeout=3.5)
-                except Exception:
+                if fut in done_set:
+                    try:
+                        rec = fut.result()
+                    except Exception:
+                        rec = {"status": "UNAVAILABLE", "records": []}
+                else:
                     rec = {"status": "UNAVAILABLE", "records": []}
                 if rec.get("status") == "OK":
                     extra_records[rtype] = rec.get("records", [])
@@ -149,6 +153,8 @@ def probe_dns(
                         dnssec_validated = bool(rec["ad_dnssec"])
                 elif rec.get("status") not in {"NOT_CHECKED"}:
                     extra_records[rtype] = {"status": rec.get("status")}
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     txt_records = extra_records.get("TXT") if isinstance(extra_records.get("TXT"), list) else []
     ns_records = extra_records.get("NS") if isinstance(extra_records.get("NS"), list) else []
@@ -187,69 +193,118 @@ def _flatten_name(rdns: Any) -> dict[str, str]:
     return flat
 
 
+def _classify_network_error(exc: BaseException) -> tuple[str, str]:
+    """Differentiate transient network timeouts/resets/ISP blocks from closed-port no_https."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout", "tls_timeout"
+    err_no = getattr(exc, "errno", None)
+    if err_no in {getattr(errno, "ETIMEDOUT", -1)}:
+        return "timeout", "tls_timeout"
+    reason_txt = str(exc).lower()
+    if "timed out" in reason_txt or "timeout" in reason_txt:
+        return "timeout", "tls_timeout"
+    if isinstance(exc, ConnectionResetError | BrokenPipeError) or err_no == errno.ECONNRESET or "reset" in reason_txt:
+        return "connection_reset", "connection_reset"
+    if isinstance(exc, ConnectionRefusedError) or err_no == errno.ECONNREFUSED or "refused" in reason_txt:
+        return "connection_refused", "no_https"
+    if isinstance(exc, ssl.SSLError):
+        return "tls_handshake_error", f"tls_error:{exc.__class__.__name__}"
+    return "network_unreachable", "network_unreachable"
+
+
+def _probe_single_tls_ip(host: str, cand_ip: str, port: int, timeout: float = 2.0) -> dict[str, Any]:
+    context = ssl.create_default_context()
+    try:
+        raw, pinned_ip = connect_pinned_public(
+            host, port, timeout=timeout, resolver=lambda _, c=cand_ip: [c]
+        )
+        with raw, context.wrap_socket(raw, server_hostname=host) as tls:
+            cert = tls.getpeercert() or {}
+            issuer = _flatten_name(cert.get("issuer"))
+            subject = _flatten_name(cert.get("subject"))
+            sans = [str(val) for typ, val in (cert.get("subjectAltName") or ()) if typ == "DNS"]
+            not_before = _parse_cert_time(cert["notBefore"])
+            not_after = _parse_cert_time(cert["notAfter"])
+            now = _now()
+            days_remaining = (not_after - now).days
+            cert_age_days = max((now - not_before).days, 0)
+            validity_days = max((not_after - not_before).days, 0)
+            proto = tls.version()
+            return {
+                "status": "ok",
+                "verified": True,
+                "pinned_ip": pinned_ip,
+                "issuer": issuer.get("organizationName") or issuer.get("commonName"),
+                "subject": subject.get("commonName"),
+                "san_domains": sans[:12],
+                "hostname_matched": True,
+                "expired": days_remaining < 0,
+                "cert_age_days": cert_age_days,
+                "days_remaining": days_remaining,
+                "validity_period_days": validity_days,
+                "protocol": proto,
+            }
+    except ssl.SSLCertVerificationError as exc:
+        msg = str(exc.verify_message or exc)
+        low = msg.lower()
+        return {
+            "status": "ok",
+            "verified": False,
+            "expired": "expired" in low,
+            "hostname_mismatch": "hostname" in low or "mismatch" in low or "doesn't match" in low,
+            "verify_error": msg,
+        }
+    except UnsafeTargetError as exc:
+        return {"status": "blocked", "reason": str(exc)}
+    except (ssl.SSLError, TimeoutError, OSError) as exc:
+        err_kind, err_reason = _classify_network_error(exc)
+        return {"status": "failed", "error_kind": err_kind, "reason": err_reason}
+
+
 def probe_tls(host: str, addresses: list[str], port: int = 443) -> dict[str, Any]:
-    """Inspect the HTTPS certificate by pinning TCP strictly to an already-vetted public IP."""
+    """Inspect the HTTPS certificate by racing pinned public IPs concurrently."""
     if not addresses:
         return {"status": "skipped", "reason": "no public address"}
 
-    context = ssl.create_default_context()
-    last_tls_failure: dict[str, Any] = {"status": "failed", "reason": "https_unreachable"}
-    # Try up to 3 vetted public IPs (IPv4 preferred first) so a single slow edge POP doesn't drop HTTPS.
-    candidates = sorted(addresses, key=lambda addr: (":" in addr, addr))[:3]
-    for cand_ip in candidates:
+    cache_key = f"{host.strip().lower()}:{port}"
+    cached = _TLS_TTL_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < 300.0:
+        return dict(cached[1])
+
+    candidates = sorted(addresses, key=lambda addr: (":" in addr, addr))[:2]
+    if len(candidates) == 1:
+        res = _probe_single_tls_ip(host, candidates[0], port)
+    else:
+        pool = ThreadPoolExecutor(max_workers=len(candidates))
+        futs = [pool.submit(_probe_single_tls_ip, host, cand_ip, port) for cand_ip in candidates]
+        res = {"status": "failed", "error_kind": "timeout", "reason": "tls_timeout"}
         try:
-            raw, pinned_ip = connect_pinned_public(
-                host, port, timeout=5.0, resolver=lambda _, c=cand_ip: [c]
-            )
-            with raw, context.wrap_socket(raw, server_hostname=host) as tls:
-                cert = tls.getpeercert() or {}
-                issuer = _flatten_name(cert.get("issuer"))
-                subject = _flatten_name(cert.get("subject"))
-                sans = [str(val) for typ, val in (cert.get("subjectAltName") or ()) if typ == "DNS"]
-                not_before = _parse_cert_time(cert["notBefore"])
-                not_after = _parse_cert_time(cert["notAfter"])
-                now = _now()
-                days_remaining = (not_after - now).days
-                cert_age_days = max((now - not_before).days, 0)
-                validity_days = max((not_after - not_before).days, 0)
-                proto = tls.version()
-                return {
-                    "status": "ok",
-                    "verified": True,
-                    "pinned_ip": pinned_ip,
-                    "issuer": issuer.get("organizationName") or issuer.get("commonName"),
-                    "subject": subject.get("commonName"),
-                    "san_domains": sans[:12],
-                    "hostname_matched": True,
-                    "expired": days_remaining < 0,
-                    "cert_age_days": cert_age_days,
-                    "days_remaining": days_remaining,
-                    "validity_period_days": validity_days,
-                    "protocol": proto,
-                }
-        except ssl.SSLCertVerificationError as exc:
-            msg = str(exc.verify_message or exc)
-            low = msg.lower()
-            return {
-                "status": "ok",
-                "verified": False,
-                "expired": "expired" in low,
-                "hostname_mismatch": "hostname" in low or "mismatch" in low or "doesn't match" in low,
-                "verify_error": msg,
-            }
-        except UnsafeTargetError as exc:
-            return {"status": "blocked", "reason": str(exc)}
-        except ssl.SSLError as exc:
-            last_tls_failure = {"status": "failed", "reason": f"tls_error:{exc.__class__.__name__}"}
-        except (TimeoutError, OSError):
-            last_tls_failure = {"status": "failed", "reason": "https_unreachable"}
-    return last_tls_failure
+            pending = set(futs)
+            deadline = time.monotonic() + 2.2
+            while pending:
+                rem = max(0.05, deadline - time.monotonic())
+                done, pending = wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for f in done:
+                    cand_res = f.result()
+                    if cand_res.get("status") in {"ok", "blocked"}:
+                        res = cand_res
+                        pending = set()
+                        break
+                    res = cand_res
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    if res.get("status") == "ok":
+        _TLS_TTL_CACHE[cache_key] = (time.monotonic(), dict(res))
+    return res
 
 
 # -------------------------------------------------------------------------------- RDAP & WHOIS
 def _raw_whois(server: str, query: str) -> str:
-    with socket.create_connection((server, 43), timeout=PROBE_TIMEOUT_SECONDS) as sock:
-        sock.settimeout(PROBE_TIMEOUT_SECONDS)
+    with socket.create_connection((server, 43), timeout=1.5) as sock:
+        sock.settimeout(1.5)
         sock.sendall(f"{query}\r\n".encode("ascii", "ignore"))
         chunks: list[bytes] = []
         while True:
@@ -319,35 +374,49 @@ def registered_domain(host: str) -> str:
     return parts.top_domain_under_public_suffix or host
 
 
+_DIRECT_RDAP_PREFIX: dict[str, str] = {
+    "com": "https://rdap.verisign.com/com/v1/domain/",
+    "net": "https://rdap.verisign.com/net/v1/domain/",
+    "org": "https://rdap.publicinterestregistry.org/rdap/domain/",
+    "info": "https://rdap.identitydigital.services/rdap/domain/",
+}
+
+
 def probe_rdap(domain: str, transport: HttpTransport = default_http_transport) -> dict[str, Any]:
     """Query public RDAP for structured registration dates without inventing unavailable fields."""
     if os.environ.get("GUARDURL_ENABLE_LIVE_RDAP", "true").strip().lower() == "false":
         return {"status": "unavailable", "reason": "rdap disabled"}
     cached = _RDAP_TTL_CACHE.get(domain)
-    if cached and (time.monotonic() - cached[0]) < 300.0:
+    if cached and (time.monotonic() - cached[0]) < 1800.0:
         return dict(cached[1])
+    q_dom = urllib.parse.quote(domain)
+    tld = domain.rsplit(".", 1)[-1].lower() if "." in domain else ""
+    urls = [f"https://rdap.org/domain/{q_dom}"]
+    if transport is default_http_transport and tld in _DIRECT_RDAP_PREFIX:
+        urls = [f"{_DIRECT_RDAP_PREFIX[tld]}{q_dom}", f"https://rdap.org/domain/{q_dom}"]
+
     code = 0
     raw = b""
     last_exc: Exception | None = None
-    for attempt in range(2):
+    for rdap_url in urls:
+        last_exc = None
         try:
             code, raw = transport(
                 "GET",
-                f"https://rdap.org/domain/{urllib.parse.quote(domain)}",
+                rdap_url,
                 {
                     "Accept": "application/rdap+json, application/json",
                     "User-Agent": "GuardURL-Inspector/1.0",
                 },
                 None,
-                6.5,
+                1.8,
             )
-            last_exc = None
-            break
+            if code in {200, 404, 429}:
+                break
         except (TimeoutError, OSError, urllib.error.URLError) as exc:
             last_exc = exc
-            if attempt == 0:
-                time.sleep(0.15)
-    if last_exc is not None:
+            continue
+    if last_exc is not None and code == 0:
         return {"status": "unavailable", "reason": "rdap unreachable"}
 
     if code == 404:
@@ -519,6 +588,21 @@ def _inspect_passive_http_security(url: str, pinned_ip: str, timeout: float = 3.
         resp = conn.getresponse()
         hdrs = {k.lower(): v for k, v in resp.getheaders()}
         ctype = hdrs.get("content-type", "").lower()
+        cdisp = hdrs.get("content-disposition", "").lower()
+        clean_path = (parts.path or "").split("?", 1)[0].lower()
+        exec_exts = (".exe", ".msi", ".scr", ".ps1", ".bat", ".vbs", ".hta", ".apk", ".dll")
+        exec_mimes = (
+            "application/x-msdownload",
+            "application/x-dosexec",
+            "application/vnd.microsoft.portable-executable",
+            "application/vnd.android.package-archive",
+            "application/x-msi",
+        )
+        executable_payload = (
+            any(mime in ctype for mime in exec_mimes)
+            or any(clean_path.endswith(ext) for ext in exec_exts)
+            or any(f"{ext}\"" in cdisp or cdisp.endswith(ext) for ext in exec_exts)
+        )
         body_text = ""
         if 200 <= int(resp.status) < 400 and ("html" in ctype or not ctype):
             body_text = resp.read(32_768).decode("utf-8", errors="replace")
@@ -552,6 +636,8 @@ def _inspect_passive_http_security(url: str, pinned_ip: str, timeout: float = 3.
             "has_password_input": has_pw,
             "external_form_host": external_form_host,
             "title_brand_mismatch": mismatched_brand,
+            "executable_payload": executable_payload,
+            "content_type": ctype[:80] or None,
         }
     except (TimeoutError, OSError, http.client.HTTPException):
         return {}
@@ -597,12 +683,103 @@ def _default_redirect_requester(url: str, pinned_ip: str, timeout: int) -> tuple
     return 405, {}
 
 
+def _single_pass_http_get(
+    url: str,
+    pinned_ip: str,
+    timeout: float = 1.8,
+) -> tuple[int, dict[str, str], dict[str, Any]]:
+    """Perform ONE pinned HTTP/HTTPS GET reading headers + <=32KB HTML (no extra round trip)."""
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "http").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+
+    conn: http.client.HTTPConnection = (
+        _PinnedHTTPSConnection(host, pinned_ip, port, timeout=timeout)
+        if scheme == "https"
+        else _PinnedHTTPConnection(pinned_ip, port, timeout=timeout)
+    )
+    try:
+        conn.request(
+            "GET",
+            target,
+            headers={
+                "Host": parts.netloc,
+                "User-Agent": "GuardURL-Inspector/1.0",
+                "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                "Connection": "close",
+            },
+        )
+        resp = conn.getresponse()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        code = int(resp.status)
+        if 300 <= code < 400:
+            return code, hdrs, {}
+
+        ctype = hdrs.get("content-type", "").lower()
+        cdisp = hdrs.get("content-disposition", "").lower()
+        clean_path = (parts.path or "").split("?", 1)[0].lower()
+        exec_exts = (".exe", ".msi", ".scr", ".ps1", ".bat", ".vbs", ".hta", ".apk", ".dll")
+        exec_mimes = (
+            "application/x-msdownload",
+            "application/x-dosexec",
+            "application/vnd.microsoft.portable-executable",
+            "application/vnd.android.package-archive",
+            "application/x-msi",
+        )
+        executable_payload = (
+            any(mime in ctype for mime in exec_mimes)
+            or any(clean_path.endswith(ext) for ext in exec_exts)
+            or any(f"{ext}\"" in cdisp or cdisp.endswith(ext) for ext in exec_exts)
+        )
+        body_text = ""
+        if 200 <= code < 400 and ("html" in ctype or not ctype):
+            body_text = resp.read(32_768).decode("utf-8", errors="replace")
+
+        title_match = _HTML_TITLE_RE.search(body_text)
+        page_title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:120] if title_match else ""
+        has_pw = bool(_HTML_PW_INPUT_RE.search(body_text))
+        reg = registered_domain(host)
+        external_form_host: str | None = None
+        for act_match in _HTML_FORM_ACTION_RE.finditer(body_text):
+            act_host = (urlsplit(act_match.group(1)).hostname or "").lower()
+            if act_host and registered_domain(act_host) != reg:
+                external_form_host = act_host
+                break
+
+        mismatched_brand: str | None = None
+        low_title = page_title.lower()
+        for brand_key, allowed_roots in _PASSIVE_BRAND_TITLES.items():
+            if brand_key in low_title and reg not in allowed_roots:
+                mismatched_brand = brand_key
+                break
+
+        return code, hdrs, {
+            "final_status": code,
+            "hsts": bool(hdrs.get("strict-transport-security")),
+            "csp": bool(hdrs.get("content-security-policy")),
+            "x_frame_options": hdrs.get("x-frame-options"),
+            "server": hdrs.get("server", "")[:60] or None,
+            "page_title": page_title or None,
+            "has_password_input": has_pw,
+            "external_form_host": external_form_host,
+            "title_brand_mismatch": mismatched_brand,
+            "executable_payload": executable_payload,
+            "content_type": ctype[:80] or None,
+        }
+    finally:
+        conn.close()
+
+
 def probe_redirects(
     url: str,
     *,
     resolver: Resolver = default_resolver,
     requester: RedirectRequester | None = None,
-    max_hops: int = 5,
+    max_hops: int = 4,
 ) -> dict[str, Any]:
     """Inspect redirect chain safely hop-by-hop, validating every destination IP against SSRF."""
     if not url or not url.lower().startswith(("http://", "https://")):
@@ -613,6 +790,12 @@ def probe_redirects(
     ):
         return {"status": "NOT_CHECKED", "reason": "live redirect fetch disabled", "hops": [], "cross_domain": False}
 
+    use_single_pass = requester is None and resolver is default_resolver
+    if use_single_pass:
+        cached = _REDIRECT_TTL_CACHE.get(url)
+        if cached and (time.monotonic() - cached[0]) < 120.0:
+            return dict(cached[1])
+
     req_fn = requester or _default_redirect_requester
     hops: list[dict[str, Any]] = []
     current = url
@@ -620,6 +803,7 @@ def probe_redirects(
     cross_domain = False
     redirect_to_private = False
     blocked_or_failed_reason: str | None = None
+    http_security: dict[str, Any] = {}
 
     for hop_idx in range(max_hops):
         parts = urlsplit(current)
@@ -632,25 +816,28 @@ def probe_redirects(
             hops.append({"url": current, "host": host, "blocked": blocked_or_failed_reason})
             break
         try:
-            # Prefer IPv4 pinned address and try one fallback IP if the first times out cleanly.
             last_req_exc: Exception | None = None
             code = 0
             hdrs: dict[str, str] = {}
-            used_ip = ips[0]
-            for cand_ip in ips[:2]:
+            hop_sec: dict[str, Any] = {}
+            for cand_ip in sorted(ips, key=lambda addr: (":" in addr, addr))[:2]:
                 try:
-                    code, hdrs = req_fn(current, cand_ip, int(max(PROBE_TIMEOUT_SECONDS, 5.0)))
-                    used_ip = cand_ip
+                    if use_single_pass:
+                        code, hdrs, hop_sec = _single_pass_http_get(current, cand_ip, timeout=1.8)
+                    else:
+                        code, hdrs = req_fn(current, cand_ip, int(max(PROBE_TIMEOUT_SECONDS, 2.0)))
                     last_req_exc = None
                     break
-                except (TimeoutError, OSError, urllib.error.URLError) as exc:
+                except (TimeoutError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
                     last_req_exc = exc
             if last_req_exc is not None:
                 raise last_req_exc
-        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+        except (TimeoutError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+            err_kind, _ = _classify_network_error(exc)
             return {
                 "status": "UNAVAILABLE",
-                "reason": exc.__class__.__name__,
+                "error_kind": err_kind,
+                "reason": f"{err_kind} ({exc.__class__.__name__})",
                 "hops": hops,
                 "cross_domain": cross_domain,
                 "redirect_to_private": redirect_to_private,
@@ -664,11 +851,9 @@ def probe_redirects(
                 cross_domain = True
             current = next_url
             continue
+        if hop_sec:
+            http_security = hop_sec
         break
-
-    http_security: dict[str, Any] = {}
-    if requester is None and resolver is default_resolver and hops and "status" in hops[-1] and not blocked_or_failed_reason:
-        http_security = _inspect_passive_http_security(current, used_ip)
 
     if redirect_to_private or (blocked_or_failed_reason and ("non-public" in blocked_or_failed_reason or "internal" in blocked_or_failed_reason)):
         status = "DETECTED"
@@ -678,7 +863,7 @@ def probe_redirects(
         status = "WARNING"
     else:
         status = "PASSED"
-    return {
+    out = {
         "status": status,
         "reason": blocked_or_failed_reason,
         "hops": hops,
@@ -687,6 +872,9 @@ def probe_redirects(
         "redirect_to_private": redirect_to_private,
         "http_security": http_security,
     }
+    if use_single_pass and status in {"PASSED", "WARNING"}:
+        _REDIRECT_TTL_CACHE[url] = (time.monotonic(), dict(out))
+    return out
 
 
 # --------------------------------------------------------------------------------- SIGNALS
@@ -722,16 +910,29 @@ def derive_signals(enrichment: dict[str, Any]) -> list[Signal]:
     redirects = enrichment.get("redirects", {})
 
     if dns.get("status") == "failed":
-        signals.append(
-            Signal(
-                "dns_unresolved",
-                "medium",
-                "Website address does not exist",
-                "The domain name does not resolve to any server on the public internet.",
-                source="dns_resolver",
-                category="dns_reputation",
+        if str(dns.get("error_kind") or "").upper() == "TIMEOUT":
+            signals.append(
+                Signal(
+                    "dns_timeout",
+                    "info",
+                    "DNS lookup timed out (transient)",
+                    "DNS resolution timed out during quick probe; background verification will retry.",
+                    source="dns_resolver",
+                    category="network_reachability",
+                    verified=False,
+                )
             )
-        )
+        else:
+            signals.append(
+                Signal(
+                    "dns_unresolved",
+                    "medium",
+                    "Website address does not exist",
+                    "The domain name does not resolve to any server on the public internet.",
+                    source="dns_resolver",
+                    category="dns_reputation",
+                )
+            )
     if dns.get("status") == "blocked":
         signals.append(
             Signal(
@@ -812,17 +1013,6 @@ def derive_signals(enrichment: dict[str, Any]) -> list[Signal]:
                     category="tls_security",
                 )
             )
-        elif isinstance(tls.get("cert_age_days"), int) and tls["cert_age_days"] < 7:
-            signals.append(
-                Signal(
-                    "tls_fresh",
-                    "medium",
-                    "Security certificate issued days ago",
-                    f"The certificate is only {tls['cert_age_days']} day(s) old.",
-                    source="tls_handshake",
-                    category="tls_security",
-                )
-            )
         elif tls.get("verified"):
             signals.append(
                 Signal(
@@ -834,17 +1024,60 @@ def derive_signals(enrichment: dict[str, Any]) -> list[Signal]:
                     category="tls_security",
                 )
             )
+            # Short-lived ACME CAs (Let's Encrypt 90d, ZeroSSL 90d, Google Trust Services ~90d)
+            # routinely renew every 60d (~84d remaining), so recent issuance alone is NOT a threat.
+            # Only flag tls_fresh when combined with suspicious indicators (domain < 30d or suspicious form/redirect).
+            cert_age = tls.get("cert_age_days")
+            http_sec_check = redirects.get("http_security") or {}
+            corroborating_reasons: list[str] = []
+            if isinstance(age, int) and age < 30:
+                corroborating_reasons.append(f"newly registered domain ({age}d old)")
+            if http_sec_check.get("title_brand_mismatch") or http_sec_check.get("external_form_host"):
+                corroborating_reasons.append("suspicious HTML/credential form activity")
+            if redirects.get("cross_domain"):
+                corroborating_reasons.append("cross-domain redirect chain")
+            if isinstance(cert_age, int) and cert_age < 7 and corroborating_reasons:
+                signals.append(
+                    Signal(
+                        "tls_fresh",
+                        "medium",
+                        "Fresh certificate paired with suspicious indicator",
+                        f"Certificate was issued {cert_age} day(s) ago on a domain with "
+                        + " and ".join(corroborating_reasons)
+                        + ".",
+                        source="tls_handshake",
+                        category="tls_security",
+                    )
+                )
     elif tls.get("status") == "failed" and dns.get("status") == "ok":
-        signals.append(
-            Signal(
-                "no_https",
-                "medium",
-                "No secure HTTPS connection offered",
-                "The destination failed HTTPS/TLS negotiation on port 443.",
-                source="tls_handshake",
-                category="tls_security",
+        err_kind = str(tls.get("error_kind") or "").lower()
+        if err_kind in {"timeout", "connection_reset", "network_unreachable"}:
+            reason_desc = {
+                "timeout": "HTTPS handshake timed out on port 443 — may reflect an ISP/firewall block or origin timeout rather than lack of HTTPS.",
+                "connection_reset": "TLS TCP connection was reset (ECONNRESET) — consistent with firewall, DPI/ISP filtering, or origin reset rather than unencrypted-only hosting.",
+                "network_unreachable": "Origin network was unreachable on port 443.",
+            }[err_kind]
+            signals.append(
+                Signal(
+                    f"tls_{err_kind}",
+                    "info",
+                    f"HTTPS probe blocked or timed out ({err_kind.replace('_', ' ')})",
+                    reason_desc,
+                    source="tls_handshake",
+                    category="network_reachability",
+                )
             )
-        )
+        else:
+            signals.append(
+                Signal(
+                    "no_https",
+                    "medium",
+                    "No secure HTTPS connection offered",
+                    "Port 443 actively refused or rejected TLS negotiation without a valid HTTPS service.",
+                    source="tls_handshake",
+                    category="tls_security",
+                )
+            )
 
     if redirects.get("redirect_to_private"):
         signals.append(
@@ -892,6 +1125,17 @@ def derive_signals(enrichment: dict[str, Any]) -> list[Signal]:
                 category="phishing",
             )
         )
+    if http_sec.get("executable_payload"):
+        signals.append(
+            Signal(
+                "executable_payload_delivery",
+                "high",
+                "Direct executable/binary payload delivery detected",
+                f"HTTP endpoint serves an executable or installer payload ({http_sec.get('content_type') or 'executable path'}).",
+                source="redirect_inspector",
+                category="malware",
+            )
+        )
 
     return signals
 
@@ -920,10 +1164,19 @@ def build_checks_matrix(enrichment: dict[str, Any]) -> dict[str, dict[str, Any]]
     if redirects.get("status") in {"PASSED", "WARNING"} and http_sec.get("final_status"):
         redir_detail = f"HTTP {http_sec['final_status']} · {redir_detail}" + (f" · {'/'.join(sec_hdrs)}" if sec_hdrs else "")
 
+    dns_err_kind = str(dns.get("error_kind") or "").upper()
     dns_status = (
         "DETECTED"
         if dns.get("status") == "blocked"
-        else ("PASSED" if dns.get("status") == "ok" else ("FAILED" if dns.get("status") == "failed" else "UNAVAILABLE"))
+        else (
+            "PASSED"
+            if dns.get("status") == "ok"
+            else (
+                "UNAVAILABLE"
+                if (dns.get("status") == "failed" and dns_err_kind == "TIMEOUT")
+                else ("FAILED" if dns.get("status") == "failed" else "UNAVAILABLE")
+            )
+        )
     )
     tls_status = (
         "NOT_CHECKED"
@@ -949,25 +1202,43 @@ def build_checks_matrix(enrichment: dict[str, Any]) -> dict[str, dict[str, Any]]
     )
     intel_checked_list = list(intel.get("providers_checked") or [])
     intel_unavail_list = list(intel.get("providers_unavailable") or [])
-    intel_checked = bool(intel_checked_list)
-    intel_status = (
-        "DETECTED"
-        if intel.get("confirmed_malicious")
-        else ("PASSED" if intel_checked else "UNAVAILABLE")
-    )
-    intel_detail = (
-        f"Checked: {', '.join(intel_checked_list)}"
-        if intel_checked_list
-        else "No active threat feeds reached"
-    )
+    total_ti_count = len(intel_checked_list) + len(intel_unavail_list)
+    if intel.get("confirmed_malicious"):
+        intel_status = "DETECTED"
+    elif not intel_checked_list:
+        intel_status = "UNAVAILABLE"
+    elif intel_unavail_list and len(intel_checked_list) <= len(intel_unavail_list):
+        intel_status = "PARTIAL"
+    else:
+        intel_status = "PASSED"
+
+    if intel_checked_list:
+        prefix = f"{len(intel_checked_list)}/{total_ti_count}" if total_ti_count > 0 else f"{len(intel_checked_list)}"
+        intel_detail = f"{prefix} active feeds checked: {', '.join(intel_checked_list)}"
+    else:
+        intel_detail = "No active threat feeds reached"
     if intel_unavail_list:
         intel_detail = f"{intel_detail} ({len(intel_unavail_list)} unconfigured/unavailable)"
 
+    tls_detail = tls.get("verify_error") or tls.get("issuer") or tls.get("reason") or "skipped"
+    if tls_status == "FAILED" and tls.get("error_kind"):
+        tls_detail = f"{tls['error_kind']}: {tls_detail}"
+
     return {
         "dns": {"status": dns_status, "detail": dns_base_detail, "timestamp": now_iso},
-        "tls": {"status": tls_status, "detail": tls.get("verify_error") or tls.get("issuer") or tls.get("reason") or "skipped", "timestamp": now_iso},
+        "tls": {
+            "status": tls_status,
+            "error_kind": tls.get("error_kind"),
+            "detail": tls_detail,
+            "timestamp": now_iso,
+        },
         "domain_registration": {"status": reg_status, "detail": whois.get("created") or whois.get("reason") or "unavailable", "timestamp": now_iso},
-        "redirect_chain": {"status": redirects.get("status", "NOT_CHECKED"), "detail": redir_detail, "timestamp": now_iso},
+        "redirect_chain": {
+            "status": redirects.get("status", "NOT_CHECKED"),
+            "error_kind": redirects.get("error_kind"),
+            "detail": redir_detail,
+            "timestamp": now_iso,
+        },
         "threat_intelligence": {"status": intel_status, "detail": intel_detail, "timestamp": now_iso},
     }
 
@@ -982,8 +1253,56 @@ def build_enrichment(
     tls_probe: Callable[[str, list[str]], dict[str, Any]] = probe_tls,
     threat_intel_providers: list[Any] | None = None,
     redirect_requester: RedirectRequester | None = None,
+    budget_seconds: float | None = None,
 ) -> dict[str, Any]:
-    dns = probe_dns(host, resolver, record_resolver)
+    overall_deadline = (time.monotonic() + float(budget_seconds)) if budget_seconds is not None else None
+    # Fast SSRF + public-IP resolution first (~0-350ms with cache/parallel DoH)
+    if record_resolver is _default_doh_record_lookup:
+        dns_cap = (
+            (
+                2.0
+                if float(budget_seconds) >= 3.0
+                else (1.4 if float(budget_seconds) >= 2.0 else min(0.42, max(0.20, float(budget_seconds) * 0.60)))
+            )
+            if budget_seconds is not None
+            else 2.0
+        )
+        fast_resolver: Resolver = (
+            (lambda h, c=dns_cap: default_resolver(h, timeout_sec=c))
+            if resolver is default_resolver
+            else resolver
+        )
+        try:
+            public_ips = assert_public_host(host.strip().lower(), fast_resolver)
+            ipv4 = [a for a in public_ips if ":" not in a]
+            ipv6 = [a for a in public_ips if ":" in a]
+            dns: dict[str, Any] = {
+                "status": "ok",
+                "addresses": public_ips[:8],
+                "address_count": len(public_ips),
+                "records": {"A": ipv4[:8], "AAAA": ipv6[:8]},
+                "dnssec_validated": False,
+                "infrastructure": {"has_ns": False, "has_mx": False, "has_spf": False, "dnssec_validated": False, "nameservers": []},
+            }
+        except UnsafeTargetError as exc:
+            msg = str(exc)
+            if "non-public" in msg or "internal" in msg:
+                status, error_kind = "blocked", "NON_PUBLIC_ADDRESS"
+            elif "nxdomain" in msg.lower() or "gaierror" in msg.lower():
+                status, error_kind = "failed", "NXDOMAIN_OR_UNRESOLVED"
+            elif "timeout" in msg.lower():
+                status, error_kind = "failed", "TIMEOUT"
+            else:
+                status, error_kind = "failed", "RESOLUTION_FAILED"
+            dns = {
+                "status": status,
+                "error_kind": error_kind,
+                "reason": msg,
+                "addresses": [],
+                "records": {},
+            }
+    else:
+        dns = probe_dns(host, resolver, record_resolver)
     addresses = dns.get("addresses", [])
 
     if dns["status"] == "blocked":
@@ -1005,34 +1324,98 @@ def build_enrichment(
             "findings": [],
         }
     else:
-        # Execute independent network probes concurrently to keep live deep scans fast.
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            tls_fut = pool.submit(tls_probe, host, addresses) if dns["status"] == "ok" else None
-            whois_fut = pool.submit(probe_whois, host, whois_client)
-            redir_fut = (
-                pool.submit(probe_redirects, raw_url or "", resolver=resolver, requester=redirect_requester)
-                if raw_url
-                else None
+        rem_budget = (
+            max(0.15, overall_deadline - time.monotonic())
+            if overall_deadline is not None
+            else None
+        )
+        # Guarantee >=0.35s headroom when rem_budget>=0.60s so ti_fut settles cleanly inside wait(active_futs)
+        ti_budget = (
+            (max(0.15, rem_budget - 0.35) if rem_budget >= 0.60 else max(0.10, rem_budget * 0.65))
+            if rem_budget is not None
+            else None
+        )
+        pool = ThreadPoolExecutor(max_workers=5)
+        dns_doh_fut = (
+            pool.submit(probe_dns, host, resolver, record_resolver)
+            if (record_resolver is _default_doh_record_lookup and dns["status"] == "ok")
+            else None
+        )
+        tls_fut = pool.submit(tls_probe, host, addresses) if dns["status"] == "ok" else None
+        whois_fut = pool.submit(probe_whois, host, whois_client)
+        redir_fut = (
+            pool.submit(probe_redirects, raw_url or "", resolver=resolver, requester=redirect_requester)
+            if raw_url
+            else None
+        )
+        ti_target = raw_url or f"https://{host}/"
+        ti_fut = (
+            pool.submit(
+                query_threat_intelligence,
+                ti_target,
+                providers=threat_intel_providers,
+                budget_seconds=ti_budget,
             )
-            ti_target = raw_url or f"https://{host}/"
-            ti_fut = (
-                pool.submit(query_threat_intelligence, ti_target, providers=threat_intel_providers)
-                if (raw_url or threat_intel_providers is not None)
-                else None
-            )
+            if (raw_url or threat_intel_providers is not None)
+            else None
+        )
+        active_futs = [f for f in (dns_doh_fut, tls_fut, whois_fut, redir_fut, ti_fut) if f is not None]
+        try:
+            done_set, _ = wait(active_futs, timeout=rem_budget)
+            if dns_doh_fut is not None and dns_doh_fut in done_set:
+                dns = dns_doh_fut.result()
+                addresses = dns.get("addresses", addresses)
 
-            tls = tls_fut.result() if tls_fut is not None else {"status": "skipped", "reason": "host unresolved"}
-            whois = whois_fut.result()
-            redirects = (
-                redir_fut.result()
-                if redir_fut is not None
-                else {"status": "NOT_CHECKED", "hops": [], "cross_domain": False}
-            )
-            threat_intel = (
-                ti_fut.result()
-                if ti_fut is not None
-                else {"providers": [], "providers_checked": [], "providers_unavailable": [], "confirmed_malicious": False, "findings": []}
-            )
+            if tls_fut is None:
+                tls = {"status": "skipped", "reason": "host unresolved"}
+            elif tls_fut in done_set:
+                tls = tls_fut.result()
+            else:
+                tls = {"status": "failed", "error_kind": "timeout", "reason": "tls_timeout"}
+
+            if whois_fut in done_set:
+                whois = whois_fut.result()
+            else:
+                whois = {"status": "unavailable", "reason": "rdap finishing in background"}
+
+            if redir_fut is None:
+                redirects = {"status": "NOT_CHECKED", "hops": [], "cross_domain": False}
+            elif redir_fut in done_set:
+                redirects = redir_fut.result()
+            else:
+                redirects = {"status": "UNAVAILABLE", "error_kind": "timeout", "reason": "redirect finishing in background", "hops": [], "cross_domain": False}
+
+            if ti_fut is None:
+                threat_intel = {"providers": [], "providers_checked": [], "providers_unavailable": [], "confirmed_malicious": False, "findings": []}
+            elif ti_fut in done_set:
+                threat_intel = ti_fut.result()
+            else:
+                threat_intel = {"providers": [], "providers_checked": [], "providers_unavailable": ["threat_feeds (finishing in background)"], "confirmed_malicious": False, "findings": []}
+        finally:
+            pool.shutdown(wait=budget_seconds is None, cancel_futures=budget_seconds is not None)
+
+        # In-RAM check against active abuse.ch Feodo botnet C2 IPs (when live resolver returned public IPs)
+        if resolver is default_resolver and threat_intel_providers is None and addresses:
+            feodo_res = FeodoTrackerProvider().check_ips(addresses)
+            if feodo_res and feodo_res.status == "CONFIRMED_MALICIOUS":
+                threat_intel["confirmed_malicious"] = True
+                threat_intel.setdefault("providers", []).append(feodo_res.as_dict())
+                threat_intel.setdefault("providers_checked", []).append(feodo_res.provider)
+                threat_intel.setdefault("findings", []).append(
+                    {
+                        "id": "abuse_ch_feodo_listed",
+                        "signal_id": "abuse_ch_feodo_listed",
+                        "category": "malware",
+                        "severity": "critical",
+                        "title": "Resolved host connects to active abuse.ch Feodo botnet C2 IP",
+                        "detail": feodo_res.evidence,
+                        "evidence": feodo_res.evidence,
+                        "source": feodo_res.provider,
+                        "confidence": feodo_res.confidence,
+                        "timestamp": feodo_res.timestamp,
+                        "verified": True,
+                    }
+                )
 
     enrichment: dict[str, Any] = {
         "dns": dns,

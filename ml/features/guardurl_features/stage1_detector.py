@@ -74,13 +74,9 @@ def evaluate_stage1_layers(
     age_days = whois.get("domain_age_days")
     if is_prohibited_internal or dns.get("status") == "blocked":
         rep_status, rep_detail = "DETECTED", "Prohibited internal/private target"
-    elif sig.trusted_root_https:
+    elif official_root and sig.trusted_root_https:
         rep_status = "PASSED"
-        rep_detail = (
-            f"Official trusted platform ({comp.registered_domain})"
-            if official_root
-            else f"Reputable HTTPS root domain ({comp.registered_domain})"
-        )
+        rep_detail = f"Verified official platform allowlist ({comp.registered_domain})"
     elif isinstance(age_days, int):
         rep_status = "WARNING" if age_days < 30 else "PASSED"
         rep_detail = f"RDAP/WHOIS age: {age_days} days ({comp.registered_domain})"
@@ -91,7 +87,7 @@ def evaluate_stage1_layers(
         rep_detail = (
             f"Unverified host on elevated-abuse TLD (.{top_tld})"
             if is_abused_tld
-            else "Domain outside Top-50K allowlist; live RDAP unverified"
+            else "Non-allowlisted domain; requires live RDAP, TLS, and feed verification"
         )
     layers.append({"layer": "domain_reputation_analysis", "status": rep_status, "detail": rep_detail})
 

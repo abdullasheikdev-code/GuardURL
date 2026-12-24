@@ -33,6 +33,9 @@ WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY ml /app/ml
 COPY libs /app/libs
+COPY services/analysis-workers /app/services/analysis-workers
+COPY services/inference-service /app/services/inference-service
+COPY services/file-analyzer /app/services/file-analyzer
 COPY docs /app/docs
 COPY README.md /app/README.md
 COPY scripts /app/scripts

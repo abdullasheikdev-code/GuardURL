@@ -21,7 +21,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: control-plane
-          image: ghcr.io/guardurl/control-plane:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/control-plane:0.8.0
           ports:
             - containerPort: 8085
           env:
@@ -94,7 +94,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: inference-service
-          image: ghcr.io/guardurl/inference-service:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/inference-service:0.8.0
           ports:
             - containerPort: 8001
           env:
@@ -162,7 +162,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: analysis-workers
-          image: ghcr.io/guardurl/analysis-workers:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/analysis-workers:0.8.0
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -199,7 +199,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sandbox-service
-          image: ghcr.io/guardurl/sandbox-service:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/sandbox-service:0.8.0
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -235,7 +235,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: vision-service
-          image: ghcr.io/guardurl/vision-service:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/vision-service:0.8.0
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -271,7 +271,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: realtime-service
-          image: ghcr.io/guardurl/realtime-service:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/realtime-service:0.8.0
           ports:
             - containerPort: 8090
           readinessProbe:
@@ -323,7 +323,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: copilot-service
-          image: ghcr.io/guardurl/copilot-service:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/copilot-service:0.8.0
           ports:
             - containerPort: 8095
           readinessProbe:
@@ -375,7 +375,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: web-dashboard
-          image: ghcr.io/guardurl/web-dashboard:0.8.0
+          image: ghcr.io/abdullasheikdev-code/guardurl/web-dashboard:0.8.0
           ports:
             - containerPort: 3000
           resources:

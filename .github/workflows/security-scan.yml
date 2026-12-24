@@ -1,0 +1,47 @@
+name: Security & Supply Chain Audit
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit-python:
+    name: Python Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@42375524e23c412d93fb67b491fce71c38 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Run pip-audit on core service manifests
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          for req in ml/requirements.txt services/inference-service/requirements.txt services/analysis-workers/requirements.txt services/copilot-service/requirements.txt services/file-analyzer/requirements.txt; do
+            echo "Auditing $req"
+            pip-audit -r "$req"
+          done
+
+  dependency-audit-node:
+    name: Node.js Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Audit dashboard, realtime-service, and browser-extension
+        shell: bash
+        run: |
+          for pkg in apps/web-dashboard services/realtime-service apps/browser-extension; do
+            echo "Auditing $pkg"
+            npm --prefix "$pkg" audit --audit-level=high
+          done

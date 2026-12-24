@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-18T03:58:05.760847Z",
+  "generated_at": "2026-12-18T04:34:20.015611Z",
   "seed": 42,
   "operating_thresholds": {
     "allow": 0.021196,
@@ -28,9 +28,31 @@
         "fn": 32
       },
       "latency_ms": {
-        "p50": 0.959,
-        "p95": 2.339,
-        "p99": 3.28
+        "p50": 1.284,
+        "p95": 2.296,
+        "p99": 2.886
+      },
+      "avg_verification_coverage": 20.0
+    },
+    "user_suspicious_or_block": {
+      "count": 900,
+      "accuracy": 0.9189,
+      "precision": 0.9664,
+      "recall": 0.91,
+      "f1_score": 0.9374,
+      "false_positive_rate": 0.0633,
+      "false_negative_rate": 0.09,
+      "brier_score": 0.10592,
+      "confusion_matrix": {
+        "tp": 546,
+        "fp": 19,
+        "tn": 281,
+        "fn": 54
+      },
+      "latency_ms": {
+        "p50": 1.284,
+        "p95": 2.296,
+        "p99": 2.886
       },
       "avg_verification_coverage": 20.0
     },
@@ -50,9 +72,9 @@
         "fn": 307
       },
       "latency_ms": {
-        "p50": 0.959,
-        "p95": 2.339,
-        "p99": 3.28
+        "p50": 1.284,
+        "p95": 2.296,
+        "p99": 2.886
       },
       "avg_verification_coverage": 20.0
     }
@@ -74,9 +96,31 @@
         "fn": 32
       },
       "latency_ms": {
-        "p50": 0.95,
-        "p95": 2.36,
-        "p99": 3.36
+        "p50": 1.288,
+        "p95": 2.442,
+        "p99": 3.455
+      },
+      "avg_verification_coverage": 20.0
+    },
+    "user_suspicious_or_block": {
+      "count": 934,
+      "accuracy": 0.9208,
+      "precision": 0.968,
+      "recall": 0.9126,
+      "f1_score": 0.9395,
+      "false_positive_rate": 0.0623,
+      "false_negative_rate": 0.0874,
+      "brier_score": 0.10281,
+      "confusion_matrix": {
+        "tp": 574,
+        "fp": 19,
+        "tn": 286,
+        "fn": 55
+      },
+      "latency_ms": {
+        "p50": 1.288,
+        "p95": 2.442,
+        "p99": 3.455
       },
       "avg_verification_coverage": 20.0
     },
@@ -96,12 +140,103 @@
         "fn": 311
       },
       "latency_ms": {
-        "p50": 0.95,
-        "p95": 2.36,
-        "p99": 3.36
+        "p50": 1.288,
+        "p95": 2.442,
+        "p99": 3.455
       },
       "avg_verification_coverage": 20.0
     }
+  },
+  "hard_benign_regression": {
+    "count": 12,
+    "false_positives": 0,
+    "false_positive_rate": 0.0,
+    "cases": [
+      {
+        "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=12345&redirect_uri=https%3A%2F%2Fapp.example.org%2Fcallback&response_type=code&scope=openid%20email",
+        "category": "oauth_callback",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc&response_type=id_token",
+        "category": "oauth_callback",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://www.google.com/search?q=paypal+customer+support+phone+number&oq=paypal",
+        "category": "search_query_brand",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://r.search.yahoo.com/_ylt=Awr9DW0m/RV=2/RE=1765700000/RO=10/RU=https%3a%2f%2fwww.amazon.in%2fdp%2fB0CHWRXH8B/RK=2/RS=AbCd-",
+        "category": "search_redirect_benign",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://github.com/vercel/next.js/issues?q=is%3Aissue+is%3Aopen+login+redirect",
+        "category": "developer_portal",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://docs.python.org/3/library/urllib.parse.html#urllib.parse.urlsplit",
+        "category": "documentation_deep_path",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://www.shopify.com/pricing?utm_source=bing&utm_medium=cpc&utm_campaign=enterprise_2026",
+        "category": "retail_utm_tracking",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://stripe.com/docs/payments/checkout/how-checkout-works",
+        "category": "payment_docs",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://aws.amazon.com/console/home?region=us-east-1#/",
+        "category": "cloud_console",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://www.apple.com/shop/buy-iphone/iphone-16-pro",
+        "category": "retail_official",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy",
+        "category": "documentation_deep_path",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      },
+      {
+        "url": "https://support.cloudflare.com/hc/en-us/articles/360029779472-Troubleshooting-Cloudflare-1XXX-errors",
+        "category": "support_kb",
+        "score": 0.015,
+        "unified_verdict": "VERIFICATION_INCOMPLETE",
+        "false_positive": false
+      }
+    ]
   },
   "per_category": {
     "legitimate_websites": {
@@ -124,9 +259,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 1.031,
-          "p95": 2.172,
-          "p99": 2.819
+          "p50": 1.407,
+          "p95": 2.161,
+          "p99": 2.711
         },
         "avg_verification_coverage": 20.0
       },
@@ -146,9 +281,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 1.031,
-          "p95": 2.172,
-          "p99": 2.819
+          "p50": 1.407,
+          "p95": 2.161,
+          "p99": 2.711
         },
         "avg_verification_coverage": 20.0
       }
@@ -173,9 +308,9 @@
           "fn": 11
         },
         "latency_ms": {
-          "p50": 1.228,
-          "p95": 2.71,
-          "p99": 3.353
+          "p50": 1.382,
+          "p95": 2.704,
+          "p99": 2.936
         },
         "avg_verification_coverage": 20.0
       },
@@ -195,9 +330,9 @@
           "fn": 269
         },
         "latency_ms": {
-          "p50": 1.228,
-          "p95": 2.71,
-          "p99": 3.353
+          "p50": 1.382,
+          "p95": 2.704,
+          "p99": 2.936
         },
         "avg_verification_coverage": 20.0
       }
@@ -222,9 +357,9 @@
           "fn": 21
         },
         "latency_ms": {
-          "p50": 0.561,
-          "p95": 2.119,
-          "p99": 2.91
+          "p50": 0.759,
+          "p95": 1.65,
+          "p99": 2.3
         },
         "avg_verification_coverage": 20.0
       },
@@ -244,9 +379,9 @@
           "fn": 38
         },
         "latency_ms": {
-          "p50": 0.561,
-          "p95": 2.119,
-          "p99": 2.91
+          "p50": 0.759,
+          "p95": 1.65,
+          "p99": 2.3
         },
         "avg_verification_coverage": 20.0
       }
@@ -271,9 +406,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 1.096,
-          "p95": 1.959,
-          "p99": 1.976
+          "p50": 2.682,
+          "p95": 4.185,
+          "p99": 4.22
         },
         "avg_verification_coverage": 20.0
       },
@@ -293,9 +428,9 @@
           "fn": 1
         },
         "latency_ms": {
-          "p50": 1.096,
-          "p95": 1.959,
-          "p99": 1.976
+          "p50": 2.682,
+          "p95": 4.185,
+          "p99": 4.22
         },
         "avg_verification_coverage": 20.0
       }
@@ -320,9 +455,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.936,
-          "p95": 1.174,
-          "p99": 1.216
+          "p50": 3.443,
+          "p95": 4.063,
+          "p99": 4.183
         },
         "avg_verification_coverage": 20.0
       },
@@ -342,9 +477,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.936,
-          "p95": 1.174,
-          "p99": 1.216
+          "p50": 3.443,
+          "p95": 4.063,
+          "p99": 4.183
         },
         "avg_verification_coverage": 20.0
       }
@@ -369,9 +504,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.869,
-          "p95": 0.915,
-          "p99": 0.918
+          "p50": 2.391,
+          "p95": 2.714,
+          "p99": 2.716
         },
         "avg_verification_coverage": 20.0
       },
@@ -391,9 +526,9 @@
           "fn": 3
         },
         "latency_ms": {
-          "p50": 0.869,
-          "p95": 0.915,
-          "p99": 0.918
+          "p50": 2.391,
+          "p95": 2.714,
+          "p99": 2.716
         },
         "avg_verification_coverage": 20.0
       }
@@ -418,9 +553,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.802,
-          "p95": 7.854,
-          "p99": 9.132
+          "p50": 1.389,
+          "p95": 15.27,
+          "p99": 17.87
         },
         "avg_verification_coverage": 20.0
       },
@@ -440,9 +575,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.802,
-          "p95": 7.854,
-          "p99": 9.132
+          "p50": 1.389,
+          "p95": 15.27,
+          "p99": 17.87
         },
         "avg_verification_coverage": 20.0
       }
@@ -467,9 +602,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.723,
-          "p95": 0.773,
-          "p99": 0.777
+          "p50": 1.227,
+          "p95": 1.343,
+          "p99": 1.356
         },
         "avg_verification_coverage": 20.0
       },
@@ -489,9 +624,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.723,
-          "p95": 0.773,
-          "p99": 0.777
+          "p50": 1.227,
+          "p95": 1.343,
+          "p99": 1.356
         },
         "avg_verification_coverage": 20.0
       }
@@ -516,9 +651,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 4.804,
-          "p95": 11.234,
-          "p99": 11.806
+          "p50": 7.961,
+          "p95": 16.351,
+          "p99": 17.097
         },
         "avg_verification_coverage": 20.0
       },
@@ -538,9 +673,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 4.804,
-          "p95": 11.234,
-          "p99": 11.806
+          "p50": 7.961,
+          "p95": 16.351,
+          "p99": 17.097
         },
         "avg_verification_coverage": 20.0
       }
@@ -565,9 +700,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.268,
-          "p95": 0.525,
-          "p99": 0.62
+          "p50": 1.155,
+          "p95": 1.528,
+          "p99": 1.598
         },
         "avg_verification_coverage": 20.0
       },
@@ -587,9 +722,9 @@
           "fn": 0
         },
         "latency_ms": {
-          "p50": 0.268,
-          "p95": 0.525,
-          "p99": 0.62
+          "p50": 1.155,
+          "p95": 1.528,
+          "p99": 1.598
         },
         "avg_verification_coverage": 20.0
       }

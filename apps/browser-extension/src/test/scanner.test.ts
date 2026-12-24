@@ -7,6 +7,7 @@ import {
   scanUrlWithGateway,
   shouldInspectUrl,
 } from "../scanner.js";
+import { assessDownloadSafety } from "../downloads.js";
 
 describe("browser-extension scanner", () => {
   it("skips browser-internal and loopback URLs, inspects public http(s) URLs", () => {
@@ -73,5 +74,27 @@ describe("browser-extension scanner", () => {
     const warnUrl = buildWarningPageUrl("chrome-extension://abc/warning.html", decision);
     assert.ok(warnUrl.includes("host=evil-login.example.com"));
     assert.ok(warnUrl.includes("score=97"));
+  });
+
+  it("blocks risky executable downloads from flagged or malicious sources", () => {
+    const warnDecision = {
+      url: "https://untrusted-host.xyz/drop",
+      host: "untrusted-host.xyz",
+      verdict: "WARN" as const,
+      riskScore100: 55,
+      summary: "Suspicious",
+      checkedAt: Date.now(),
+    };
+    const exeCheck = assessDownloadSafety("update.exe", "https://untrusted-host.xyz/update.exe", warnDecision);
+    assert.equal(exeCheck.riskyExtension, true);
+    assert.equal(exeCheck.shouldBlock, true);
+
+    const safePdf = assessDownloadSafety(
+      "manual.pdf",
+      "https://docs.python.org/manual.pdf",
+      { ...warnDecision, verdict: "ALLOW", riskScore100: 3 },
+    );
+    assert.equal(safePdf.riskyExtension, false);
+    assert.equal(safePdf.shouldBlock, false);
   });
 });

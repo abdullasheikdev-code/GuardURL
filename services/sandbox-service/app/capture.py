@@ -60,21 +60,30 @@ def _parse_ip_flexible(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6A
     except ValueError:
         pass
     parts = clean.split(".")
-    if len(parts) == 4 and all(p for p in parts):
-        octets: list[int] = []
+    # Reject and decode compact POSIX IPv4 forms such as 127.1 (2-part), 10.1.2 (3-part), or 4-part octal/hex
+    if 2 <= len(parts) <= 4 and all(p for p in parts):
+        nums: list[int] = []
         for p in parts:
             try:
                 base = 16 if p.lower().startswith("0x") else (8 if len(p) > 1 and p.startswith("0") else 10)
                 num = int(p, base)
             except ValueError:
-                octets = []
+                nums = []
                 break
-            if not (0 <= num <= 255):
-                octets = []
+            if num < 0:
+                nums = []
                 break
-            octets.append(num)
-        if len(octets) == 4:
-            return ipaddress.IPv4Address(bytes(octets))
+            nums.append(num)
+        if len(nums) == len(parts):
+            try:
+                if len(nums) == 4 and all(n <= 255 for n in nums):
+                    return ipaddress.IPv4Address(bytes(nums))
+                if len(nums) == 3 and nums[0] <= 255 and nums[1] <= 255 and nums[2] <= 0xFFFF:
+                    return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
+                if len(nums) == 2 and nums[0] <= 255 and nums[1] <= 0xFFFFFF:
+                    return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
+            except ValueError:
+                pass
     return None
 
 
@@ -82,8 +91,12 @@ def _is_public(address: str) -> bool:
     ip = _parse_ip_flexible(address)
     if ip is None:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        elif ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network("64:ff9b:1::/48"):
+            # Unwrap NAT64 RFC 6052/8215 last 32 bits as embedded IPv4
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return not (
         ip.is_private
         or ip.is_loopback
@@ -156,18 +169,20 @@ def build_sandbox_event(
     }
 
 
-def capture(url: str) -> tuple[bytes | None, bytes | None, int | None]:
-    """Run an isolated capture only when SSRF-clean AND runtime isolation is verified.
-
-    Never passes ``--no-sandbox`` to Chromium. Disabled by default until deployed in an
-    isolated sandbox runtime (gVisor/Firecracker + egress policy) with SANDBOX_ISOLATION_VERIFIED=true.
-    """
+def capture_with_telemetry(
+    url: str,
+    *,
+    passive_html_bytes: int | None = None,
+) -> tuple[bytes | None, bytes | None, int | None, dict[str, Any] | None]:
+    """Run an isolated Playwright capture with full network/DOM/download telemetry."""
     if not is_sandbox_browsing_enabled():
-        return None, None, None
+        return None, None, None, None
     if not request_allowed(url):
-        return None, None, None
+        return None, None, None, None
 
     from playwright.sync_api import sync_playwright  # lazy import
+
+    from .telemetry import build_telemetry_report
 
     with sync_playwright() as pw:
         # Chromium OS sandbox MUST remain enabled; only disable /dev/shm pressure safely.
@@ -180,25 +195,79 @@ def capture(url: str) -> tuple[bytes | None, bytes | None, int | None]:
                 service_workers="block",
                 permissions=[],
             )
+            blocked_ssrf: list[str] = []
+            network_reqs: list[dict[str, str]] = []
+            blocked_downloads: list[str] = []
+            redirect_chain: list[str] = []
 
             def guard(route: Any) -> None:
-                if request_allowed(route.request.url):
+                req_url = str(route.request.url)
+                if request_allowed(req_url):
+                    if len(network_reqs) < 200:
+                        network_reqs.append(
+                            {
+                                "url": req_url[:512],
+                                "resource_type": str(getattr(route.request, "resource_type", "other")),
+                                "method": str(getattr(route.request, "method", "GET")),
+                            }
+                        )
                     route.continue_()
                 else:
+                    blocked_ssrf.append(req_url[:512])
                     route.abort("blockedbyclient")
 
             context.route("**/*", guard)
             page = context.new_page()
+
+            def _on_download(download: Any) -> None:
+                blocked_downloads.append(str(getattr(download, "url", ""))[:512])
+                try:
+                    download.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            page.on("download", _on_download)
+            page.on(
+                "framenavigated",
+                lambda frame: redirect_chain.append(str(frame.url)[:512])
+                if frame == page.main_frame and len(redirect_chain) < 30
+                else None,
+            )
+
             status: int | None = None
             try:
                 response = page.goto(url, timeout=NAV_TIMEOUT_MS, wait_until="load")
-                if response and not request_allowed(response.url):
-                    return None, None, None
+                final_url = response.url if response else page.url
+                if not request_allowed(final_url):
+                    blocked_ssrf.append(final_url[:512])
+                    return None, None, None, None
                 status = response.status if response else None
                 png = page.screenshot(type="png", full_page=False)
-                dom = page.content().encode("utf-8")[:MAX_DOM_BYTES]
-                return png, dom, status
+                html_text = page.content()
+                dom = html_text.encode("utf-8")[:MAX_DOM_BYTES]
+                telemetry = build_telemetry_report(
+                    initial_url=url,
+                    final_url=final_url,
+                    http_status=status,
+                    rendered_html=html_text,
+                    redirect_chain=redirect_chain,
+                    network_requests=network_reqs,
+                    blocked_ssrf_requests=blocked_ssrf,
+                    blocked_downloads=blocked_downloads,
+                    passive_html_bytes=passive_html_bytes,
+                )
+                return png, dom, status, telemetry.to_dict()
             except Exception:  # noqa: BLE001 - browser failure degrades safely without crash
-                return None, None, status
+                return None, None, status, None
         finally:
             browser.close()
+
+
+def capture(url: str) -> tuple[bytes | None, bytes | None, int | None]:
+    """Run an isolated capture only when SSRF-clean AND runtime isolation is verified.
+
+    Never passes ``--no-sandbox`` to Chromium. Disabled by default until deployed in an
+    isolated sandbox runtime (gVisor/Firecracker + egress policy) with SANDBOX_ISOLATION_VERIFIED=true.
+    """
+    png, dom, status, _ = capture_with_telemetry(url)
+    return png, dom, status
