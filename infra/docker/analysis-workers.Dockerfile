@@ -25,7 +25,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     TLDEXTRACT_CACHE="/tmp/.tldextract_cache"
 
-RUN groupadd --system guardurl && useradd --system --gid guardurl --home-dir /app guardurl
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system guardurl && useradd --system --gid guardurl --home-dir /app guardurl
 
 WORKDIR /app
 
@@ -36,7 +37,7 @@ COPY ml/export /app/ml/export
 COPY services/analysis-workers /app/services/analysis-workers
 
 RUN mkdir -p /tmp/.tldextract_cache \
-    && /opt/venv/bin/python -c "from guardurl_features import extract; extract(['https://example.com'])" \
+    && /opt/venv/bin/python -c "import lightgbm, shap; from guardurl_features import extract; extract(['https://example.com'])" \
     && chown -R guardurl:guardurl /app /tmp/.tldextract_cache
 
 USER guardurl

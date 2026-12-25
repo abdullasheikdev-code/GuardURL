@@ -576,11 +576,12 @@ def health() -> dict[str, Any]:
             "feature_version": FEATURE_VERSION,
             "calibration_method": runtime["thresholds"]["calibration"]["selected_method"],
         }
-    except RuntimeError as exc:
+    except Exception as exc:
         return {
             "status": "degraded",
             "artifacts_ready": False,
             "feature_version": FEATURE_VERSION,
+            "error_type": exc.__class__.__name__,
             "detail": str(exc),
         }
 
@@ -613,10 +614,10 @@ def scan_url(req: ScanRequest) -> dict[str, Any]:
             return dict(cached[1])
     try:
         runtime = _load_runtime()
-    except RuntimeError as exc:
+    except Exception as exc:
         raise HTTPException(
             status_code=503,
-            detail=f"ML artifacts not loaded yet: {exc}",
+            detail=f"ML artifacts not loaded yet ({exc.__class__.__name__}): {exc}",
         ) from exc
 
     normalizer = _load_normalizer()
