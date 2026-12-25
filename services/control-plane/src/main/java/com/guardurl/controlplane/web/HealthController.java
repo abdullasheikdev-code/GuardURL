@@ -1,11 +1,13 @@
 package com.guardurl.controlplane.web;
 
 import com.guardurl.controlplane.config.ControlPlaneProperties;
+import com.guardurl.controlplane.config.SchemaBootstrapService;
 import com.guardurl.controlplane.security.SlidingWindowRateLimiter;
 import com.guardurl.controlplane.security.TenantDbExecutor;
 import com.guardurl.controlplane.service.GatewayRoutingService;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -20,6 +22,7 @@ public class HealthController {
     private final SlidingWindowRateLimiter rateLimiter;
     private final GatewayRoutingService gatewayRoutingService;
     private final ControlPlaneProperties properties;
+    private SchemaBootstrapService schemaBootstrapService;
 
     /**
      * Constructs health controller.
@@ -41,6 +44,11 @@ public class HealthController {
         this.properties = properties;
     }
 
+    @Autowired(required = false)
+    public void setSchemaBootstrapService(SchemaBootstrapService schemaBootstrapService) {
+        this.schemaBootstrapService = schemaBootstrapService;
+    }
+
     /**
      * Reports control-plane status and subsystem connectivity without exposing secrets.
      *
@@ -49,6 +57,9 @@ public class HealthController {
     @GetMapping("/health")
     public ResponseEntity<Map<String, Object>> health() {
         boolean postgresUp = db.isHealthy();
+        if (postgresUp && schemaBootstrapService != null && !schemaBootstrapService.isSchemaReady()) {
+            schemaBootstrapService.ensureInitialized();
+        }
         boolean redisUp = rateLimiter.isRedisHealthy();
         boolean inferenceUp = gatewayRoutingService.isInferenceHealthy();
 
@@ -61,6 +72,12 @@ public class HealthController {
         payload.put("environment", properties.getEnvironment());
         payload.put("persistence_mode", postgresUp ? "postgresql_rls" : "local_session_fallback");
         payload.put("postgres_connected", postgresUp);
+        if (schemaBootstrapService != null) {
+            payload.put("schema_ready", schemaBootstrapService.isSchemaReady());
+            if (schemaBootstrapService.getLastError() != null) {
+                payload.put("schema_error", schemaBootstrapService.getLastError());
+            }
+        }
         payload.put("redis_connected", redisUp);
         payload.put("inference_service_connected", inferenceUp);
         payload.put("rate_limit_mode", redisUp ? "redis" : "memory_fallback");

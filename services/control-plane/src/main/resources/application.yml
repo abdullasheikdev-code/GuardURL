@@ -14,7 +14,7 @@ spring:
     username: ${POSTGRES_USER:guardurl_admin}
     password: ${POSTGRES_PASSWORD:}
     hikari:
-      connection-timeout: 2500
+      connection-timeout: 8000
       initialization-fail-timeout: -1
       maximum-pool-size: 16
   data:
@@ -50,7 +50,7 @@ guardurl:
   jwt-audience: ${JWT_AUDIENCE:guardurl-api}
   jwt-ttl-seconds: ${JWT_TTL_SECONDS:3600}
   oauth2-jwk-set-uri: ${OAUTH2_JWK_SET_URI:}
-  allow-demo-auth: ${INFERENCE_ALLOW_DEMO_AUTH:true}
+  allow-demo-auth: ${CONTROL_PLANE_ALLOW_DEMO_AUTH:${INFERENCE_ALLOW_DEMO_AUTH:true}}
   inference-service-url: ${INFERENCE_SERVICE_URL:http://127.0.0.1:8001}
   cors-origins: ${CORS_ORIGINS:http://127.0.0.1:3000,http://localhost:3000}
   default-rate-limit-rpm: ${DEFAULT_RATE_LIMIT_RPM:600}

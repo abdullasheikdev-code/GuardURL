@@ -857,16 +857,18 @@ export function AuthSessionModal({
                 <div>
                   <div className="mb-1 flex items-center justify-between">
                     <label className="text-[11px] font-semibold text-slate-600">Password</label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoginEmail("admin@demo-soc.guardurl.local");
-                        setLoginPassword("GuardURL-Demo-2026!");
-                      }}
-                      className="text-[11px] font-semibold text-emerald-700 hover:underline"
-                    >
-                      Use demo admin credentials
-                    </button>
+                    {providersInfo?.allow_demo_auth && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginEmail("admin@demo-soc.guardurl.local");
+                          setLoginPassword("GuardURL-Demo-2026!");
+                        }}
+                        className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                      >
+                        Use demo admin credentials
+                      </button>
+                    )}
                   </div>
                   <input
                     type="password"

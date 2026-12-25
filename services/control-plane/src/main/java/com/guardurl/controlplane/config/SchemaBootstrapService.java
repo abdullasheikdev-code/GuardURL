@@ -3,6 +3,7 @@ package com.guardurl.controlplane.config;
 import com.guardurl.controlplane.logging.JsonRedactor;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -11,8 +12,8 @@ import org.springframework.stereotype.Component;
 
 /**
  * Idempotently provisions core GuardURL PostgreSQL tables, RLS policies, and the default workspace
- * row at startup so fresh managed Postgres instances (e.g., Render PostgreSQL) work immediately
- * without requiring manual {@code init-db.sql} execution or superuser {@code vector} extensions.
+ * row at startup and on demand so fresh managed Postgres instances (e.g., Render PostgreSQL) work
+ * reliably even after cold-start sleep without requiring manual {@code init-db.sql} execution.
  */
 @Component
 public class SchemaBootstrapService implements ApplicationRunner {
@@ -23,6 +24,7 @@ public class SchemaBootstrapService implements ApplicationRunner {
     private final ControlPlaneProperties properties;
     private final JsonRedactor redactor;
     private final AtomicBoolean initialized = new AtomicBoolean(false);
+    private final AtomicReference<String> lastError = new AtomicReference<>(null);
 
     public SchemaBootstrapService(
             ObjectProvider<JdbcTemplate> jdbcProvider,
@@ -40,42 +42,50 @@ public class SchemaBootstrapService implements ApplicationRunner {
     }
 
     /**
-     * Ensures core control-plane tables and RLS policies exist in PostgreSQL. Safe to call repeatedly.
+     * Returns whether PostgreSQL core auth/tenant tables and RLS policies have been verified ready.
      */
-    public void ensureInitialized() {
+    public boolean isSchemaReady() {
+        return initialized.get();
+    }
+
+    /**
+     * Returns the latest non-secret schema initialization diagnostic if bootstrap has not succeeded yet.
+     */
+    public String getLastError() {
+        return lastError.get();
+    }
+
+    /**
+     * Ensures core control-plane tables and RLS policies exist in PostgreSQL. Safe and retryable.
+     */
+    public synchronized void ensureInitialized() {
         if (initialized.get() || "test".equalsIgnoreCase(properties.getEnvironment())) {
             return;
         }
         JdbcTemplate jdbc = jdbcProvider.getIfAvailable();
         if (jdbc == null) {
+            lastError.set("JdbcTemplate unavailable");
             return;
         }
         try {
             jdbc.queryForObject("SELECT 1", Integer.class);
-            executeSchemaDdl(jdbc);
+            executeCoreAuthDdl(jdbc);
+            executeTelemetryPartitionDdl(jdbc);
             initialized.set(true);
+            lastError.set(null);
             redactor.info("postgres_schema_ready", Map.of("environment", properties.getEnvironment()));
         } catch (Exception ex) {
+            String summary = ex.getClass().getSimpleName() + ": "
+                    + JsonRedactor.redactText(ex.getMessage() == null ? "unavailable" : ex.getMessage());
+            lastError.set(summary);
             redactor.warn("postgres_schema_bootstrap_deferred", Map.of(
                     "exception_type", ex.getClass().getSimpleName(),
-                    "detail", ex.getMessage() == null ? "unavailable" : ex.getMessage()
+                    "detail", summary
             ));
         }
     }
 
-    private void executeSchemaDdl(JdbcTemplate jdbc) {
-        jdbc.execute("""
-                CREATE OR REPLACE FUNCTION set_updated_at()
-                RETURNS TRIGGER
-                LANGUAGE plpgsql
-                AS $$
-                BEGIN
-                  NEW.updated_at = now();
-                  RETURN NEW;
-                END;
-                $$
-                """);
-
+    private void executeCoreAuthDdl(JdbcTemplate jdbc) {
         jdbc.execute("""
                 CREATE TABLE IF NOT EXISTS tenants (
                   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -115,6 +125,45 @@ public class SchemaBootstrapService implements ApplicationRunner {
                   expires_at TIMESTAMPTZ,
                   revoked_at TIMESTAMPTZ
                 )
+                """);
+
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+                  actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
+                  action TEXT NOT NULL,
+                  target_resource TEXT NOT NULL,
+                  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """);
+
+        jdbc.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created_at ON audit_logs (tenant_id, created_at DESC)");
+
+        applyTenantIsolationRls(jdbc, new String[]{"users", "api_keys", "audit_logs"});
+
+        jdbc.update(
+                "INSERT INTO tenants (id, name, slug, plan_tier, is_active) VALUES (?::uuid, ?, ?, ?, TRUE) "
+                        + "ON CONFLICT (slug) DO NOTHING",
+                DEFAULT_TENANT_ID,
+                "GuardURL Enterprise SOC",
+                "demo-soc",
+                "enterprise"
+        );
+    }
+
+    private void executeTelemetryPartitionDdl(JdbcTemplate jdbc) {
+        jdbc.execute("""
+                CREATE OR REPLACE FUNCTION set_updated_at()
+                RETURNS TRIGGER
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                  NEW.updated_at = now();
+                  RETURN NEW;
+                END;
+                $$
                 """);
 
         jdbc.execute("""
@@ -174,7 +223,7 @@ public class SchemaBootstrapService implements ApplicationRunner {
                 $$
                 """);
 
-        jdbc.execute("SELECT ensure_scan_reports_partitions(3)");
+        jdbc.queryForObject("SELECT ensure_scan_reports_partitions(3)", String.class);
         jdbc.execute("CREATE TABLE IF NOT EXISTS scan_reports_default PARTITION OF scan_reports DEFAULT");
 
         jdbc.execute("""
@@ -197,25 +246,16 @@ public class SchemaBootstrapService implements ApplicationRunner {
                 )
                 """);
 
-        jdbc.execute("""
-                CREATE TABLE IF NOT EXISTS audit_logs (
-                  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                  tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-                  actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
-                  action TEXT NOT NULL,
-                  target_resource TEXT NOT NULL,
-                  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-                  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                )
-                """);
-
         jdbc.execute("CREATE INDEX IF NOT EXISTS idx_scan_reports_tenant_created_at ON scan_reports (tenant_id, created_at DESC)");
         jdbc.execute("CREATE INDEX IF NOT EXISTS idx_scan_reports_tenant_url_hash ON scan_reports (tenant_id, url_hash)");
         jdbc.execute("CREATE INDEX IF NOT EXISTS idx_feedback_labels_scan_id ON feedback_labels (scan_id)");
         jdbc.execute("CREATE INDEX IF NOT EXISTS idx_feedback_labels_tenant_id ON feedback_labels (tenant_id)");
-        jdbc.execute("CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created_at ON audit_logs (tenant_id, created_at DESC)");
 
-        for (String table : new String[]{"users", "api_keys", "scan_reports", "feedback_labels", "audit_logs"}) {
+        applyTenantIsolationRls(jdbc, new String[]{"scan_reports", "feedback_labels"});
+    }
+
+    private void applyTenantIsolationRls(JdbcTemplate jdbc, String[] tables) {
+        for (String table : tables) {
             jdbc.execute("ALTER TABLE " + table + " ENABLE ROW LEVEL SECURITY");
             jdbc.execute("ALTER TABLE " + table + " FORCE ROW LEVEL SECURITY");
             jdbc.execute("DROP POLICY IF EXISTS tenant_isolation_policy ON " + table);
@@ -225,14 +265,5 @@ public class SchemaBootstrapService implements ApplicationRunner {
                     + " WITH CHECK (current_setting('app.platform_scope', true) = 'true'"
                     + " OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)");
         }
-
-        jdbc.update(
-                "INSERT INTO tenants (id, name, slug, plan_tier, is_active) VALUES (?::uuid, ?, ?, ?, TRUE) "
-                        + "ON CONFLICT (slug) DO NOTHING",
-                DEFAULT_TENANT_ID,
-                "GuardURL Enterprise SOC",
-                "demo-soc",
-                "enterprise"
-        );
     }
 }

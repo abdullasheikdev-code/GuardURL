@@ -2,6 +2,7 @@ package com.guardurl.controlplane.service;
 
 import com.guardurl.controlplane.config.ApiException;
 import com.guardurl.controlplane.config.ControlPlaneProperties;
+import com.guardurl.controlplane.config.SchemaBootstrapService;
 import com.guardurl.controlplane.security.ApiKeyAuthService;
 import com.guardurl.controlplane.security.GuardUrlPrincipal;
 import com.guardurl.controlplane.security.JwtService;
@@ -120,6 +121,19 @@ public class AuthGatewayService {
         this.localStore = localStore;
     }
 
+    private SchemaBootstrapService schemaBootstrapService;
+
+    @Autowired(required = false)
+    public void setSchemaBootstrapService(SchemaBootstrapService schemaBootstrapService) {
+        this.schemaBootstrapService = schemaBootstrapService;
+    }
+
+    private void ensureSchemaReady() {
+        if (schemaBootstrapService != null && !schemaBootstrapService.isSchemaReady()) {
+            schemaBootstrapService.ensureInitialized();
+        }
+    }
+
     /**
      * Authenticates a PostgreSQL user with Argon2id password verification and returns a signed JWT.
      *
@@ -218,6 +232,7 @@ public class AuthGatewayService {
         String keyPrefixToIssue = generatedKey.keyPrefix();
 
         try {
+            ensureSchemaReady();
             db.asPlatform(jdbc -> {
                 Integer slugMatches = jdbc.queryForObject(
                         "SELECT COUNT(*) FROM tenants WHERE slug = ?",
@@ -638,6 +653,7 @@ public class AuthGatewayService {
 
     private UserRow findUserByEmail(String cleanEmail, String tenantSlug) {
         try {
+            ensureSchemaReady();
             List<UserRow> rows = db.asPlatform(jdbc -> {
                 if (tenantSlug != null && !tenantSlug.isBlank()) {
                     return jdbc.query(
@@ -670,6 +686,7 @@ public class AuthGatewayService {
 
     private UserRow resolveOrProvisionOAuthUser(String provider, String cleanEmail, String tenantSlug) {
         try {
+            ensureSchemaReady();
             UserRow existing = findUserByEmail(cleanEmail, tenantSlug);
             if (existing != null) {
                 return existing;
@@ -891,6 +908,7 @@ public class AuthGatewayService {
         String keyPrefixToIssue = generatedKey.keyPrefix();
 
         try {
+            ensureSchemaReady();
             db.asPlatform(jdbc -> {
                 Integer slugMatches = jdbc.queryForObject(
                         "SELECT COUNT(*) FROM tenants WHERE slug = ?",
