@@ -73,7 +73,13 @@ public class TenantDbExecutor {
     public <T> T asPlatform(Function<JdbcTemplate, T> callback) {
         ensureCircuitClosed();
         try {
-            return transactionTemplate.execute(status -> callback.apply(jdbcTemplate));
+            return transactionTemplate.execute(status -> {
+                jdbcTemplate.queryForObject(
+                        "SELECT set_config('app.platform_scope', 'true', true)",
+                        String.class
+                );
+                return callback.apply(jdbcTemplate);
+            });
         } catch (CannotCreateTransactionException | DataAccessResourceFailureException ex) {
             tripCircuit();
             throw ex;

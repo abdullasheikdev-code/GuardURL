@@ -361,22 +361,58 @@ public class OAuth2ProviderService {
     }
 
     private void requireProviderConfigured(String normProvider) {
-        boolean configured = switch (normProvider) {
-            case "google" -> nonBlank(properties.getGoogleClientId())
-                    && nonBlank(properties.getGoogleClientSecret());
-            case "github" -> nonBlank(properties.getGithubClientId())
-                    && nonBlank(properties.getGithubClientSecret());
-            case "okta" -> nonBlank(properties.getOktaIssuer())
-                    && nonBlank(properties.getOktaClientId())
-                    && nonBlank(properties.getOktaClientSecret());
-            default -> false;
-        };
-        if (!configured) {
+        if (!isProviderConfigured(normProvider, properties)) {
             throw new ApiException(
                     HttpStatus.NOT_IMPLEMENTED,
-                    "Live OAuth2 credentials for '" + normProvider + "' are not configured in .env"
+                    "Live OAuth2 credentials for '" + normProvider + "' are not configured or use placeholder text"
             );
         }
+    }
+
+    /**
+     * Checks whether the requested OAuth2/OIDC provider has non-placeholder live credentials.
+     *
+     * @param normProvider normalized provider identifier (google, github, okta)
+     * @param props control-plane properties
+     * @return true when configured with plausible non-placeholder credentials
+     */
+    public static boolean isProviderConfigured(String normProvider, ControlPlaneProperties props) {
+        if (props == null) {
+            return false;
+        }
+        return switch (normProvider) {
+            case "google" -> isRealCredential(props.getGoogleClientId())
+                    && props.getGoogleClientId().trim().endsWith(".apps.googleusercontent.com")
+                    && isRealCredential(props.getGoogleClientSecret());
+            case "github" -> isRealCredential(props.getGithubClientId())
+                    && isRealCredential(props.getGithubClientSecret());
+            case "okta" -> isRealCredential(props.getOktaIssuer())
+                    && isRealCredential(props.getOktaClientId())
+                    && isRealCredential(props.getOktaClientSecret());
+            default -> false;
+        };
+    }
+
+    private static boolean isRealCredential(String value) {
+        if (value == null) {
+            return false;
+        }
+        String trimmed = value.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        return !lower.equals("none")
+                && !lower.equals("null")
+                && !lower.equals("disabled")
+                && !lower.equals("n/a")
+                && !lower.equals("na")
+                && !lower.equals("skip")
+                && !lower.equals("tbd")
+                && !lower.startsWith("replace-with-")
+                && !lower.startsWith("placeholder")
+                && !lower.startsWith("your-")
+                && !lower.startsWith("<");
     }
 
     private String callbackUri(String normProvider) {
@@ -435,10 +471,6 @@ public class OAuth2ProviderService {
         }
         String trimmed = url.trim();
         return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
-    }
-
-    private static boolean nonBlank(String s) {
-        return s != null && !s.isBlank();
     }
 
     private static String stringClaim(Object obj) {

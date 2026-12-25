@@ -188,41 +188,72 @@ CREATE INDEX IF NOT EXISTS idx_feedback_labels_tenant_id
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created_at
   ON audit_logs (tenant_id, created_at DESC);
 
--- Row-Level Security (defense-in-depth tenant isolation keyed on app.tenant_id)
+-- Row-Level Security (defense-in-depth tenant isolation keyed on app.tenant_id;
+-- platform auth/onboarding lookups run transaction-locally with app.platform_scope='true')
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE users FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_policy ON users;
 CREATE POLICY tenant_isolation_policy ON users
-  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
-  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+  USING (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  )
+  WITH CHECK (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  );
 
 ALTER TABLE api_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE api_keys FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_policy ON api_keys;
 CREATE POLICY tenant_isolation_policy ON api_keys
-  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
-  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+  USING (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  )
+  WITH CHECK (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  );
 
 ALTER TABLE scan_reports ENABLE ROW LEVEL SECURITY;
 ALTER TABLE scan_reports FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_policy ON scan_reports;
 CREATE POLICY tenant_isolation_policy ON scan_reports
-  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
-  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+  USING (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  )
+  WITH CHECK (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  );
 
 ALTER TABLE feedback_labels ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback_labels FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_policy ON feedback_labels;
 CREATE POLICY tenant_isolation_policy ON feedback_labels
-  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
-  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+  USING (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  )
+  WITH CHECK (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  );
 
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation_policy ON audit_logs;
 CREATE POLICY tenant_isolation_policy ON audit_logs
-  USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
-  WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+  USING (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  )
+  WITH CHECK (
+    current_setting('app.platform_scope', true) = 'true'
+    OR tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+  );
 
 -- Privileges for non-superuser application role
 GRANT USAGE ON SCHEMA public TO guardurl_app;

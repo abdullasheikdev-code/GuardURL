@@ -305,4 +305,26 @@ class TenantGovernanceTest {
                 () -> localStore.updateMemberRole(newTenantId, creatorId, RolePolicy.ROLE_ANALYST)
         );
     }
+
+    @Test
+    void oauthRejectsPlaceholderAndNonGoogleClientIds() {
+        ControlPlaneProperties props = new ControlPlaneProperties();
+        props.setGoogleClientId("not-a-google-client-id");
+        props.setGoogleClientSecret("secret-value");
+        assertFalse(OAuth2ProviderService.isProviderConfigured("google", props));
+
+        props.setGoogleClientId("placeholder-id.apps.googleusercontent.com");
+        assertFalse(OAuth2ProviderService.isProviderConfigured("google", props));
+
+        props.setGoogleClientId("1234567890-abc.apps.googleusercontent.com");
+        props.setGoogleClientSecret("none");
+        assertFalse(OAuth2ProviderService.isProviderConfigured("google", props));
+
+        props.setGoogleClientSecret("GOCSPX-real-secret-value");
+        assertTrue(OAuth2ProviderService.isProviderConfigured("google", props));
+
+        props.setGithubClientId("placeholder-gh-id");
+        props.setGithubClientSecret("gh-secret");
+        assertFalse(OAuth2ProviderService.isProviderConfigured("github", props));
+    }
 }

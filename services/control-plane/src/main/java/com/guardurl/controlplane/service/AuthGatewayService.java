@@ -328,7 +328,7 @@ public class AuthGatewayService {
         String gwBase = stripTrailingSlash(properties.getPublicGatewayOrigin());
         Map<String, Object> providers = new LinkedHashMap<>();
 
-        boolean googleOk = hasCredentials(properties.getGoogleClientId(), properties.getGoogleClientSecret());
+        boolean googleOk = OAuth2ProviderService.isProviderConfigured("google", properties);
         providers.put("google", providerMeta(
                 "google",
                 googleOk,
@@ -336,7 +336,7 @@ public class AuthGatewayService {
                 List.of("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
         ));
 
-        boolean githubOk = hasCredentials(properties.getGithubClientId(), properties.getGithubClientSecret());
+        boolean githubOk = OAuth2ProviderService.isProviderConfigured("github", properties);
         providers.put("github", providerMeta(
                 "github",
                 githubOk,
@@ -344,9 +344,7 @@ public class AuthGatewayService {
                 List.of("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET")
         ));
 
-        boolean oktaOk = hasCredentials(properties.getOktaClientId(), properties.getOktaClientSecret())
-                && properties.getOktaIssuer() != null
-                && !properties.getOktaIssuer().isBlank();
+        boolean oktaOk = OAuth2ProviderService.isProviderConfigured("okta", properties);
         providers.put("okta", providerMeta(
                 "okta",
                 oktaOk,
@@ -839,11 +837,6 @@ public class AuthGatewayService {
             );
         }
         return normalized;
-    }
-
-    private boolean hasCredentials(String clientId, String clientSecret) {
-        return clientId != null && !clientId.isBlank()
-                && clientSecret != null && !clientSecret.isBlank();
     }
 
     private String stripTrailingSlash(String rawUrl) {
